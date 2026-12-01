@@ -43,7 +43,10 @@
   ansible.builtin.file:
     path: /etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf
     state: absent
-  notify: Reload logind for the kubelet inhibitor delay
+  notify:
+    - Reload logind for the kubelet inhibitor delay
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
 
 - name: Let the kubelet delay shutdown for its grace period (logind)
   become: true
@@ -62,7 +65,13 @@
       # (InhibitDelayMaxSec=30). Check: systemd-analyze cat-config systemd/logind.conf
       [Login]
       InhibitDelayMaxSec={{ [gpu_node_shutdown_grace_seconds | int, 5] | max }}
-  notify: Reload logind for the kubelet inhibitor delay
+  # The kubelet compares logind's limit only when it starts, and if the limit
+  # is short it gives up on graceful shutdown until its next restart. So a
+  # logind change restarts it too (after the reload: handler order).
+  notify:
+    - Reload logind for the kubelet inhibitor delay
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
 
 # The kubelet reads the drop-in only with --config-dir, which
 # kubelet-reservations.yml (or k8s_worker, before the join) writes to
@@ -112,6 +121,38 @@
 # Proof that the feature is on: with a grace period the kubelet holds a
 # "delay" inhibitor lock on shutdown. With 0s it holds none, which is how it
 # was before. Not in --check, where nothing was restarted.
+#
+# A kubelet that started while logind's limit was too short has given up on
+# graceful shutdown and will not retry, even with nothing left to change. Look
+# for the lock first and restart the kubelet once if it is missing, so the
+# play repairs that state instead of failing on it every run.
+- name: Look for the kubelet's shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: systemd-inhibit --list --no-pager --no-legend
+  register: gpu_node_inhibitors_before
+  changed_when: false
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode
+
+- name: Restart the kubelet if it holds no shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: restarted
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode
+    - gpu_node_inhibitors_before.stdout_lines
+      | select('search', '(?i)kubelet') | select('search', 'shutdown')
+      | select('search', 'delay') | list | length == 0
+  notify: Wait for the GPU node to report Ready
+
+- name: Apply the kubelet restart
+  ansible.builtin.meta: flush_handlers
+
 - name: Check that the kubelet holds a shutdown inhibitor lock
   become: true
   become_method: ansible.builtin.sudo
