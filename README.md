@@ -523,9 +523,17 @@ issue #65). `roles/gpu_node` sets `shutdownGracePeriod` and
 (`gpu_node_shutdown_grace_seconds`, `gpu_node_shutdown_grace_critical_seconds`)
 in the kubelet drop-in
 `/etc/kubernetes/kubelet.conf.d/60-graceful-shutdown.conf` (ADR 0002), and
-writes `/etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf` with
-`InhibitDelayMaxSec` set to the same period. logind's default is 5s, which
-would cut the kubelet's grace period short.
+writes `/etc/systemd/logind.conf.d/zz-kubelet-graceful-shutdown.conf` with
+`InhibitDelayMaxSec` set to the same period. logind's default is 5s, and
+Ubuntu's `unattended-upgrades` ships a drop-in that sets 30s. Either one cuts
+the grace period short, and the kubelet then starts without graceful shutdown
+at all ("Failed to start node shutdown manager"). logind applies drop-ins from
+`/etc`, `/run` and `/usr/lib` in file-name order, so the `zz-` prefix makes
+this one win. To see which file wins:
+
+```bash
+systemd-analyze cat-config systemd/logind.conf
+```
 
 On shutdown the kubelet holds the machine for up to 60s: it marks the Node
 `NotReady` with "node is shutting down", terminates ordinary pods first, then

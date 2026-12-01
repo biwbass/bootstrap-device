@@ -30,11 +30,26 @@
     group: root
     mode: "0755"
 
+# logind reads drop-ins from /etc, /run and /usr/lib in one list sorted by
+# file name, and the last one wins. Ubuntu's unattended-upgrades ships
+# /usr/lib/systemd/logind.conf.d/unattended-upgrades-logind-maxdelay.conf
+# with InhibitDelayMaxSec=30, which sorts after a 50- file and after the
+# kubelet's own 99-kubelet.conf. The kubelet then fails with "waiting for
+# logind InhibitDelayMaxSec to update" and starts without graceful shutdown.
+# The zz- prefix sorts after any vendor file.
+- name: Remove the logind drop-in that a vendor file overrode
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf
+    state: absent
+  notify: Reload logind for the kubelet inhibitor delay
+
 - name: Let the kubelet delay shutdown for its grace period (logind)
   become: true
   become_method: ansible.builtin.sudo
   ansible.builtin.copy:
-    dest: /etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf
+    dest: /etc/systemd/logind.conf.d/zz-kubelet-graceful-shutdown.conf
     owner: root
     group: root
     mode: "0644"
@@ -43,6 +58,8 @@
       #
       # At least the kubelet's shutdownGracePeriod, or logind ends the
       # kubelet's inhibitor lock before pods have finished terminating.
+      # Named zz- to sort after vendor drop-ins such as unattended-upgrades'
+      # (InhibitDelayMaxSec=30). Check: systemd-analyze cat-config systemd/logind.conf
       [Login]
       InhibitDelayMaxSec={{ [gpu_node_shutdown_grace_seconds | int, 5] | max }}
   notify: Reload logind for the kubelet inhibitor delay
