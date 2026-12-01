@@ -1,0 +1,98 @@
+---
+# Kubelet graceful node shutdown (gpu_node_shutdown_grace_* in defaults).
+#
+# The kubelet delays a shutdown only as long as logind lets an inhibitor lock
+# hold it, and logind's default InhibitDelayMaxSec is 5s. The drop-in goes in
+# first and logind reloads it (handler order) before the kubelet restarts, so
+# the kubelet sees the longer limit when it takes its lock. If the limit were
+# too short, the kubelet would write its own 99-kubelet.conf; this keeps the
+# value in Ansible instead.
+- name: Assert the graceful shutdown periods make sense
+  ansible.builtin.assert:
+    that:
+      - gpu_node_shutdown_grace_seconds | int >= 0
+      - gpu_node_shutdown_grace_critical_seconds | int >= 0
+      - gpu_node_shutdown_grace_critical_seconds | int < gpu_node_shutdown_grace_seconds | int
+        or gpu_node_shutdown_grace_seconds | int == 0
+    fail_msg: >-
+      gpu_node_shutdown_grace_critical_seconds must be shorter than
+      gpu_node_shutdown_grace_seconds. It is the part of that period kept for
+      critical pods, so the kubelet would leave ordinary pods no time at all.
+    quiet: true
+
+- name: Create logind's drop-in directory
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Let the kubelet delay shutdown for its grace period (logind)
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by roles/gpu_node (graceful_shutdown.yml). Do not hand-edit.
+      #
+      # At least the kubelet's shutdownGracePeriod, or logind ends the
+      # kubelet's inhibitor lock before pods have finished terminating.
+      [Login]
+      InhibitDelayMaxSec={{ [gpu_node_shutdown_grace_seconds | int, 5] | max }}
+  notify: Reload logind for the kubelet inhibitor delay
+
+- name: Install PyYAML for the kubelet config patcher
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    name: python3-yaml
+    state: present
+    update_cache: false
+
+# The same merge-only patcher as playbooks/kubelet-reservations.yml. It sets
+# these two keys and leaves the rest of the file, including the reservations,
+# as they are.
+- name: Set the kubelet's shutdown grace periods
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.script: >
+    {{ role_path }}/../../playbooks/files/kubelet-reservations-patch.py
+    '{{ gpu_node_kubelet_shutdown | to_json }}'
+  vars:
+    gpu_node_kubelet_shutdown:
+      shutdownGracePeriod: "{{ gpu_node_shutdown_grace_seconds | int }}s"
+      shutdownGracePeriodCriticalPods: "{{ gpu_node_shutdown_grace_critical_seconds | int }}s"
+  register: gpu_node_kubelet_shutdown_patch
+  changed_when: gpu_node_kubelet_shutdown_patch.rc == 2
+  failed_when: gpu_node_kubelet_shutdown_patch.rc not in [0, 2]
+  notify:
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
+
+- name: Apply the kubelet and logind changes
+  ansible.builtin.meta: flush_handlers
+
+# Proof that the feature is on: with a grace period the kubelet holds a
+# "delay" inhibitor lock on shutdown. With 0s it holds none, which is how it
+# was before. Not in --check, where nothing was restarted.
+- name: Check that the kubelet holds a shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: systemd-inhibit --list --no-pager --no-legend
+  register: gpu_node_inhibitors
+  changed_when: false
+  until: >-
+    gpu_node_inhibitors.stdout_lines
+    | select('search', '(?i)kubelet') | select('search', 'shutdown')
+    | select('search', 'delay') | list | length > 0
+  retries: 6
+  delay: 5
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode

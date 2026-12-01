@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Idempotently merge resource reservations into kubelet's config.yaml.
+"""Idempotently merge settings into kubelet's config.yaml.
+
+Written for resource reservations (playbooks/kubelet-reservations.yml); also
+used by roles/gpu_node for the graceful node shutdown periods.
 
 Reads the desired settings as a JSON blob on argv[1] and merges them into
 /var/lib/kubelet/config.yaml, leaving every other key kubeadm wrote untouched.
@@ -78,7 +81,7 @@ def main():
             changed = True
 
     if not changed:
-        print("kubelet config already has the wanted reservations")
+        print("kubelet config already has the wanted settings")
         return 0
 
     if not os.path.exists(BACKUP):
@@ -96,7 +99,7 @@ def main():
             os.unlink(tmp)
         raise
 
-    print("kubelet config updated with reservations")
+    print("kubelet config updated: %s" % ", ".join(sorted(wanted)))
     return 2
 
 

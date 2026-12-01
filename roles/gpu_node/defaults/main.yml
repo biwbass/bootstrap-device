@@ -30,3 +30,16 @@ gpu_node_toolkit_version: "1.20.2-1"
 # is stable across reboots. Empty disables the whole step.
 gpu_node_models_disk: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
 gpu_node_models_mount: /var/lib/models
+
+# Kubelet graceful node shutdown (ADR 0001, section 2; issue #65). The backstop
+# for a shutdown that does not come from gpu-power, such as Shutdown pressed in
+# the Proxmox UI: the kubelet holds a systemd inhibitor lock, marks the Node
+# NotReady ("node is shutting down") and terminates pods with their normal
+# grace period instead of letting them be killed. The second value is the part
+# of the first kept back for system-node-critical pods, which stop last.
+#
+# 0 turns the feature off. Seconds, because logind's InhibitDelayMaxSec is set
+# from the same number and must be at least as long. Whatever shuts the VM
+# down must wait longer than this: gpu-power uses a 180s shutdown timeout.
+gpu_node_shutdown_grace_seconds: 60
+gpu_node_shutdown_grace_critical_seconds: 20
