@@ -47,30 +47,44 @@
       InhibitDelayMaxSec={{ [gpu_node_shutdown_grace_seconds | int, 5] | max }}
   notify: Reload logind for the kubelet inhibitor delay
 
-- name: Install PyYAML for the kubelet config patcher
+# The kubelet reads the drop-in only with --config-dir, which
+# kubelet-reservations.yml (or k8s_worker, before the join) writes to
+# /etc/default/kubelet. Without it the file below would be silently ignored.
+- name: Read the kubelet's extra arguments
   become: true
   become_method: ansible.builtin.sudo
-  ansible.builtin.apt:
-    name: python3-yaml
-    state: present
-    update_cache: false
+  ansible.builtin.slurp:
+    src: /etc/default/kubelet
+  register: gpu_node_kubelet_defaults
 
-# The same merge-only patcher as playbooks/kubelet-reservations.yml. It sets
-# these two keys and leaves the rest of the file, including the reservations,
-# as they are.
-- name: Set the kubelet's shutdown grace periods
+- name: Assert the kubelet reads drop-ins from {{ kubelet_config_dir }}
+  ansible.builtin.assert:
+    that:
+      - ("--config-dir=" ~ kubelet_config_dir) in (gpu_node_kubelet_defaults.content | b64decode)
+    fail_msg: >-
+      /etc/default/kubelet has no --config-dir={{ kubelet_config_dir }}, so the
+      kubelet would ignore the graceful shutdown drop-in. Run
+      playbooks/kubelet-reservations.yml first (ADR 0002).
+    quiet: true
+
+# Its own drop-in, not an edit to /var/lib/kubelet/config.yaml, which
+# `kubeadm upgrade node` regenerates (ADR 0002). Sorts after
+# 50-reservations.conf; the two set different keys.
+- name: Set the kubelet's shutdown grace periods (drop-in)
   become: true
   become_method: ansible.builtin.sudo
-  ansible.builtin.script: >
-    {{ role_path }}/../../playbooks/files/kubelet-reservations-patch.py
-    '{{ gpu_node_kubelet_shutdown | to_json }}'
-  vars:
-    gpu_node_kubelet_shutdown:
+  ansible.builtin.copy:
+    dest: "{{ kubelet_config_dir }}/60-graceful-shutdown.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by roles/gpu_node (graceful_shutdown.yml). Do not hand-edit.
+      # ADR 0001 section 2; ADR 0002.
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
       shutdownGracePeriod: "{{ gpu_node_shutdown_grace_seconds | int }}s"
       shutdownGracePeriodCriticalPods: "{{ gpu_node_shutdown_grace_critical_seconds | int }}s"
-  register: gpu_node_kubelet_shutdown_patch
-  changed_when: gpu_node_kubelet_shutdown_patch.rc == 2
-  failed_when: gpu_node_kubelet_shutdown_patch.rc not in [0, 2]
   notify:
     - Restart kubelet for graceful shutdown
     - Wait for the GPU node to report Ready

@@ -519,9 +519,11 @@ on the Node first.
 The backstop for a shutdown that does not come from `gpu-power`, such as
 Shutdown pressed in the Proxmox UI or `qm shutdown 201` (ADR 0001, section 2;
 issue #65). `roles/gpu_node` sets `shutdownGracePeriod` and
-`shutdownGracePeriodCriticalPods` in the kubelet config
+`shutdownGracePeriodCriticalPods`
 (`gpu_node_shutdown_grace_seconds`, `gpu_node_shutdown_grace_critical_seconds`)
-and writes `/etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf` with
+in the kubelet drop-in
+`/etc/kubernetes/kubelet.conf.d/60-graceful-shutdown.conf` (ADR 0002), and
+writes `/etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf` with
 `InhibitDelayMaxSec` set to the same period. logind's default is 5s, which
 would cut the kubelet's grace period short.
 
@@ -549,10 +551,10 @@ The Node should show `NotReady` with "node is shutting down", and the pod
 should end with its normal termination (exit 143 after `SIGTERM`), not as
 killed. Start the VM again afterwards with `qm start 201`.
 
-**`kubeadm upgrade node` rewrites the kubelet config.** It regenerates
-`/var/lib/kubelet/config.yaml` from the cluster's `kubelet-config` ConfigMap,
-which drops these settings as well as the reservations. Run
-`main.yml --limit gpu` (and `kubelet-reservations.yml`) again after an upgrade.
+The drop-in is read only with `--config-dir`, which
+`kubelet-reservations.yml` writes to `/etc/default/kubelet`. On an
+already-joined node, run that playbook first; the role fails with a clear
+message if the flag is missing.
 
 ### Done by hand on Proxmox
 
@@ -635,6 +637,27 @@ capacity, and 3600m of CPU instead of 4.
 Runs one host at a time — restarting every kubelet at once would take all three
 NotReady together, and that includes the only control plane. Restarting a
 kubelet does not stop running containers.
+
+### Where the settings live
+
+In a kubelet drop-in, `/etc/kubernetes/kubelet.conf.d/50-reservations.conf`,
+read through `--config-dir` in `/etc/default/kubelet`. They are **not** in
+`/var/lib/kubelet/config.yaml`. They used to be, and the 1.31→1.36 upgrade
+wiped them on the control plane and both Pis: `kubeadm upgrade` regenerates
+that file from the cluster's `kubelet-config` ConfigMap. kubeadm never touches
+the drop-in directory, so nothing has to be re-applied after an upgrade. The
+decision is in
+[docs/adr/0002-kubelet-config-drop-ins.md](docs/adr/0002-kubelet-config-drop-ins.md).
+
+Check a node from the API, without logging in:
+
+```bash
+kubectl get nodes -o custom-columns='NAME:.metadata.name,CAPACITY:.status.capacity.memory,ALLOCATABLE:.status.allocatable.memory'
+```
+
+Allocatable should be about 1.5Gi below capacity on the Pis and the control
+plane, and about 3.5Gi below on the GPU worker. A gap of about 100Mi means the
+reservations are not applied.
 
 ### The node-name trap
 
