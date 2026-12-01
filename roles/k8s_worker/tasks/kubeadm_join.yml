@@ -24,16 +24,31 @@
     - not k8s_worker_kubelet_conf.stat.exists
     - k8s_node_name is defined
 
+# Created before the join so --config-dir below points at a directory that
+# exists. The kubelet refuses to start on a missing one. Drop-ins land here
+# later (ADR 0002).
+- name: Create the kubelet drop-in directory
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: "{{ kubelet_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: not k8s_worker_kubelet_conf.stat.exists
+
 # Written before the join, so the kubelet applies the taints in the very
-# request that creates the Node. Only on a node that has not joined yet: on a
-# joined node playbooks/kubelet-reservations.yml owns this file (and writes the
-# same taints alongside --hostname-override), and --register-with-taints would
-# have no effect there anyway.
+# request that creates the Node, and reads drop-ins from its first start. Only
+# on a node that has not joined yet: on a joined node
+# playbooks/kubelet-reservations.yml owns this file (and writes the same taints
+# and --config-dir alongside --hostname-override), and --register-with-taints
+# would have no effect there anyway.
 #
 # The kubeadm drop-in (10-kubeadm.conf) sources this file and passes
 # $KUBELET_EXTRA_ARGS to the kubelet, and kubeadm join restarts the kubelet,
 # so nothing here needs a restart of its own.
-- name: Set the taints the kubelet registers the node with
+- name: Set the kubelet's drop-in directory and registration taints
   become: true
   become_method: ansible.builtin.sudo
   ansible.builtin.copy:
@@ -44,10 +59,9 @@
     content: |
       # Written by roles/k8s_worker before kubeadm join. Once the node has
       # joined, playbooks/kubelet-reservations.yml takes this file over.
-      KUBELET_EXTRA_ARGS=--register-with-taints={{ kubelet_register_taints | join(',') }}
-  when:
-    - not k8s_worker_kubelet_conf.stat.exists
-    - kubelet_register_taints | default([]) | length > 0
+      {% set taints = kubelet_register_taints | default([]) %}
+      KUBELET_EXTRA_ARGS=--config-dir={{ kubelet_config_dir }}{{ (' --register-with-taints=' ~ taints | join(',')) if taints else '' }}
+  when: not k8s_worker_kubelet_conf.stat.exists
 
 - name: Generate a fresh join command on the control plane
   ansible.builtin.command: kubeadm token create --print-join-command

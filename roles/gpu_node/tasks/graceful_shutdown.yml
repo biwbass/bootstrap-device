@@ -1,0 +1,170 @@
+---
+# Kubelet graceful node shutdown (gpu_node_shutdown_grace_* in defaults).
+#
+# The kubelet delays a shutdown only as long as logind lets an inhibitor lock
+# hold it, and logind's default InhibitDelayMaxSec is 5s. The drop-in goes in
+# first and logind reloads it (handler order) before the kubelet restarts, so
+# the kubelet sees the longer limit when it takes its lock. If the limit were
+# too short, the kubelet would write its own 99-kubelet.conf; this keeps the
+# value in Ansible instead.
+- name: Assert the graceful shutdown periods make sense
+  ansible.builtin.assert:
+    that:
+      - gpu_node_shutdown_grace_seconds | int >= 0
+      - gpu_node_shutdown_grace_critical_seconds | int >= 0
+      - gpu_node_shutdown_grace_critical_seconds | int < gpu_node_shutdown_grace_seconds | int
+        or gpu_node_shutdown_grace_seconds | int == 0
+    fail_msg: >-
+      gpu_node_shutdown_grace_critical_seconds must be shorter than
+      gpu_node_shutdown_grace_seconds. It is the part of that period kept for
+      critical pods, so the kubelet would leave ordinary pods no time at all.
+    quiet: true
+
+- name: Create logind's drop-in directory
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# logind reads drop-ins from /etc, /run and /usr/lib in one list sorted by
+# file name, and the last one wins. Ubuntu's unattended-upgrades ships
+# /usr/lib/systemd/logind.conf.d/unattended-upgrades-logind-maxdelay.conf
+# with InhibitDelayMaxSec=30, which sorts after a 50- file and after the
+# kubelet's own 99-kubelet.conf. The kubelet then fails with "waiting for
+# logind InhibitDelayMaxSec to update" and starts without graceful shutdown.
+# The zz- prefix sorts after any vendor file.
+- name: Remove the logind drop-in that a vendor file overrode
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d/50-kubelet-graceful-shutdown.conf
+    state: absent
+  notify:
+    - Reload logind for the kubelet inhibitor delay
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
+
+- name: Let the kubelet delay shutdown for its grace period (logind)
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/zz-kubelet-graceful-shutdown.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by roles/gpu_node (graceful_shutdown.yml). Do not hand-edit.
+      #
+      # At least the kubelet's shutdownGracePeriod, or logind ends the
+      # kubelet's inhibitor lock before pods have finished terminating.
+      # Named zz- to sort after vendor drop-ins such as unattended-upgrades'
+      # (InhibitDelayMaxSec=30). Check: systemd-analyze cat-config systemd/logind.conf
+      [Login]
+      InhibitDelayMaxSec={{ [gpu_node_shutdown_grace_seconds | int, 5] | max }}
+  # The kubelet compares logind's limit only when it starts, and if the limit
+  # is short it gives up on graceful shutdown until its next restart. So a
+  # logind change restarts it too (after the reload: handler order).
+  notify:
+    - Reload logind for the kubelet inhibitor delay
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
+
+# The kubelet reads the drop-in only with --config-dir, which
+# kubelet-reservations.yml (or k8s_worker, before the join) writes to
+# /etc/default/kubelet. Without it the file below would be silently ignored.
+- name: Read the kubelet's extra arguments
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.slurp:
+    src: /etc/default/kubelet
+  register: gpu_node_kubelet_defaults
+
+- name: Assert the kubelet reads drop-ins from {{ kubelet_config_dir }}
+  ansible.builtin.assert:
+    that:
+      - ("--config-dir=" ~ kubelet_config_dir) in (gpu_node_kubelet_defaults.content | b64decode)
+    fail_msg: >-
+      /etc/default/kubelet has no --config-dir={{ kubelet_config_dir }}, so the
+      kubelet would ignore the graceful shutdown drop-in. Run
+      playbooks/kubelet-reservations.yml first (ADR 0002).
+    quiet: true
+
+# Its own drop-in, not an edit to /var/lib/kubelet/config.yaml, which
+# `kubeadm upgrade node` regenerates (ADR 0002). Sorts after
+# 50-reservations.conf; the two set different keys.
+- name: Set the kubelet's shutdown grace periods (drop-in)
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.copy:
+    dest: "{{ kubelet_config_dir }}/60-graceful-shutdown.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by roles/gpu_node (graceful_shutdown.yml). Do not hand-edit.
+      # ADR 0001 section 2; ADR 0002.
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
+      shutdownGracePeriod: "{{ gpu_node_shutdown_grace_seconds | int }}s"
+      shutdownGracePeriodCriticalPods: "{{ gpu_node_shutdown_grace_critical_seconds | int }}s"
+  notify:
+    - Restart kubelet for graceful shutdown
+    - Wait for the GPU node to report Ready
+
+- name: Apply the kubelet and logind changes
+  ansible.builtin.meta: flush_handlers
+
+# Proof that the feature is on: with a grace period the kubelet holds a
+# "delay" inhibitor lock on shutdown. With 0s it holds none, which is how it
+# was before. Not in --check, where nothing was restarted.
+#
+# A kubelet that started while logind's limit was too short has given up on
+# graceful shutdown and will not retry, even with nothing left to change. Look
+# for the lock first and restart the kubelet once if it is missing, so the
+# play repairs that state instead of failing on it every run.
+- name: Look for the kubelet's shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: systemd-inhibit --list --no-pager --no-legend
+  register: gpu_node_inhibitors_before
+  changed_when: false
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode
+
+- name: Restart the kubelet if it holds no shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: restarted
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode
+    - gpu_node_inhibitors_before.stdout_lines
+      | select('search', '(?i)kubelet') | select('search', 'shutdown')
+      | select('search', 'delay') | list | length == 0
+  notify: Wait for the GPU node to report Ready
+
+- name: Apply the kubelet restart
+  ansible.builtin.meta: flush_handlers
+
+- name: Check that the kubelet holds a shutdown inhibitor lock
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: systemd-inhibit --list --no-pager --no-legend
+  register: gpu_node_inhibitors
+  changed_when: false
+  until: >-
+    gpu_node_inhibitors.stdout_lines
+    | select('search', '(?i)kubelet') | select('search', 'shutdown')
+    | select('search', 'delay') | list | length > 0
+  retries: 6
+  delay: 5
+  when:
+    - gpu_node_shutdown_grace_seconds | int > 0
+    - not ansible_check_mode

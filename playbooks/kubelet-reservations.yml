@@ -23,6 +23,13 @@
 # kernel kills one at random. More RAM alone does not fix this; it only moves
 # the cliff.
 #
+# WHERE THE SETTINGS LIVE
+#
+# In a KubeletConfiguration drop-in, {{ kubelet_config_dir }}/50-reservations.conf,
+# read through --config-dir (ADR 0002). They used to be merged into
+# /var/lib/kubelet/config.yaml, and the 2026-08-28 upgrade wiped them there:
+# `kubeadm upgrade node` regenerates that file from the cluster ConfigMap.
+#
 # Safe to run: restarting the kubelet does not stop running containers, and
 # static pods keep serving. The node may flick NotReady for a few seconds,
 # which is why this runs one host at a time.
@@ -78,6 +85,10 @@
     # it. Set unconditionally, even where the hostname currently matches, so a
     # future hostname change cannot reintroduce it.
     #
+    # --config-dir points the kubelet at the drop-in directory (ADR 0002). It
+    # is on every node, even one with no drop-ins, so roles/gpu_node and later
+    # settings can rely on it.
+    #
     # --register-with-taints carries over what roles/k8s_worker wrote before
     # the join (kubelet_register_taints, inventory/group_vars/gpu.yml). It only
     # acts when a Node is first registered, but dropping it here would make the
@@ -99,27 +110,58 @@
           # the CN of its client certificate. Without this it uses the system
           # hostname, and on a host renamed after joining the node authorizer
           # rejects it.
+          #
+          # --config-dir: node-specific kubelet settings are drop-ins there, not
+          # edits to /var/lib/kubelet/config.yaml, which kubeadm upgrade rewrites.
           {% set taints = kubelet_register_taints | default([]) %}
-          KUBELET_EXTRA_ARGS=--hostname-override={{ kubelet_reservations_node_name }}{{ (' --register-with-taints=' ~ taints | join(',')) if taints else '' }}
+          {% set args = ['--hostname-override=' ~ kubelet_reservations_node_name, '--config-dir=' ~ kubelet_config_dir] %}
+          {% if taints %}{% set args = args + ['--register-with-taints=' ~ taints | join(',')] %}{% endif %}
+          KUBELET_EXTRA_ARGS={{ args | join(' ') }}
       notify: Restart kubelet
 
-    - name: Install PyYAML for the config patcher
-      become: true
-      become_method: ansible.builtin.sudo
-      ansible.builtin.apt:
-        name: python3-yaml
-        state: present
-        update_cache: false
+    # The kubelet exits at startup if evictionSoft names a signal that has no
+    # evictionSoftGracePeriod, and a node whose kubelet will not start takes
+    # every pod on it down. Checked here, before anything is written.
+    - name: Assert every soft eviction signal has a grace period
+      vars:
+        soft_signals: "{{ (kubelet_reservations.evictionSoft | default({})).keys() | list }}"
+        grace_signals: "{{ (kubelet_reservations.evictionSoftGracePeriod | default({})).keys() | list }}"
+      ansible.builtin.assert:
+        that:
+          - soft_signals | difference(grace_signals) | length == 0
+        fail_msg: >-
+          evictionSoft signals without an evictionSoftGracePeriod:
+          {{ soft_signals | difference(grace_signals) | join(', ') }}. The
+          kubelet would refuse to start.
+        quiet: true
 
-    - name: Merge the reservations into the kubelet config
+    - name: Create the kubelet drop-in directory
       become: true
       become_method: ansible.builtin.sudo
-      ansible.builtin.script: >
-        files/kubelet-reservations-patch.py
-        '{{ kubelet_reservations | to_json }}'
-      register: kubelet_reservations_patch
-      changed_when: kubelet_reservations_patch.rc == 2
-      failed_when: kubelet_reservations_patch.rc not in [0, 2]
+      ansible.builtin.file:
+        path: "{{ kubelet_config_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # A drop-in overrides the same keys in /var/lib/kubelet/config.yaml. Older
+    # nodes may still have reservations merged into that file by the patcher
+    # this replaced; the drop-in wins over them.
+    - name: Write the reservations drop-in
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.copy:
+        dest: "{{ kubelet_config_dir }}/50-reservations.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by playbooks/kubelet-reservations.yml. Do not hand-edit.
+          # Values: kubelet_reservations in inventory/group_vars. ADR 0002.
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          {{ kubelet_reservations | to_nice_yaml(indent=2, sort_keys=false) }}
       notify: Restart kubelet
 
     - name: Apply the change before checking the result

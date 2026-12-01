@@ -67,6 +67,9 @@ puts edits on `main`.
 - **Node names.** The kubelet registers under `uname -n`, not
   `hostname -f`. Cloud-init VMs on Proxmox get a short `uname -n` unless the
   FQDN drop-in is set. Node names can't change after a join.
+- **Kubelet settings go in drop-ins,** in `/etc/kubernetes/kubelet.conf.d`
+  (ADR 0002), never in `/var/lib/kubelet/config.yaml`: `kubeadm upgrade`
+  rewrites that file.
 - **The control plane runs Ubuntu 26.04:**
   - `/usr/bin/test` is uutils, and its `-r` ignores ACLs. Use bash's `[ -r ]`.
   - `sudo` is sudo-rs.

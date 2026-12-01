@@ -102,6 +102,18 @@ kubelet_reservations:
   enforceNodeAllocatable:
     - pods
 
+# Where the kubelet reads KubeletConfiguration drop-ins (--config-dir), ADR 0002.
+# Every node-specific kubelet setting goes here, one file per concern:
+#
+#   50-reservations.conf        playbooks/kubelet-reservations.yml
+#   60-graceful-shutdown.conf   roles/gpu_node (gpu group only)
+#
+# Not /var/lib/kubelet/config.yaml: `kubeadm upgrade node` regenerates that
+# file from the cluster's kubelet-config ConfigMap, which is how the control
+# plane and the Pis lost their reservations in the 2026-08-28 upgrade.
+# kubeadm never touches this directory.
+kubelet_config_dir: /etc/kubernetes/kubelet.conf.d
+
 # Timezone for every cluster node (roles/k8s_common/tasks/timezone.yml).
 #
 # UTC on purpose. Containers do not inherit the host timezone unless it is

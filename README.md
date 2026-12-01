@@ -464,6 +464,9 @@ function (`0c:00.1` `10de:1aef`) are alone in IOMMU group 29.
 - The `gpu` group has its own `kubelet_reservations` in
   `inventory/group_vars/gpu.yml`, sized for 48 GB: 2.5 GiB reserved and 1 GiB
   hard eviction.
+- Kubelet graceful node shutdown (`shutdownGracePeriod: 60s`, 20s of it for
+  critical pods) and logind's `InhibitDelayMaxSec` to match. See
+  [Graceful node shutdown](#graceful-node-shutdown) below.
 
 **GPU Operator (homelab-infra#93).** Install it with `driver.enabled=false`
 and `toolkit.enabled=false`. The operator's driver container would rebuild
@@ -511,6 +514,103 @@ Until it exists, assume nothing about the node staying up. For maintenance
 on the VM once it does, set the annotation `power.homelab.internal/hold=awake`
 on the Node first.
 
+### Graceful node shutdown
+
+The backstop for a shutdown that does not come from `gpu-power`, such as
+Shutdown pressed in the Proxmox UI or `qm shutdown 201` (ADR 0001, section 2;
+issue #65). `roles/gpu_node` sets `shutdownGracePeriod` and
+`shutdownGracePeriodCriticalPods`
+(`gpu_node_shutdown_grace_seconds`, `gpu_node_shutdown_grace_critical_seconds`)
+in the kubelet drop-in
+`/etc/kubernetes/kubelet.conf.d/60-graceful-shutdown.conf` (ADR 0002), and
+writes `/etc/systemd/logind.conf.d/zz-kubelet-graceful-shutdown.conf` with
+`InhibitDelayMaxSec` set to the same period. logind's default is 5s, and
+Ubuntu's `unattended-upgrades` ships a drop-in that sets 30s. Either one cuts
+the grace period short, and the kubelet then starts without graceful shutdown
+at all ("Failed to start node shutdown manager"). logind applies drop-ins from
+`/etc`, `/run` and `/usr/lib` in file-name order, so the `zz-` prefix makes
+this one win. To see which file wins:
+
+```bash
+systemd-analyze cat-config systemd/logind.conf
+```
+
+On shutdown the kubelet holds the machine for up to 60s: it marks the Node
+`NotReady` with "node is shutting down", terminates ordinary pods first, then
+critical ones in the last 20s. Whatever shuts the VM down must wait longer than
+that. The Proxmox UI and `gpu-power` both wait 180s; don't pass `--forceStop`.
+
+The role checks that the kubelet holds the lock. To look by hand, on the VM:
+
+```bash
+systemd-inhibit --list
+```
+
+Expect a `kubelet` entry for `shutdown` in mode `delay`.
+
+To test the whole path, run a throwaway pod that tolerates the taint and logs
+its own SIGTERM, then from the Proxmox host:
+
+```bash
+qm shutdown 201 --timeout 180
+```
+
+The Node should show `NotReady` with "node is shutting down", and the pod
+should end with its normal termination (exit 143 after `SIGTERM`), not as
+killed. Start the VM again afterwards with `qm start 201`.
+
+The drop-in is read only with `--config-dir`, which
+`kubelet-reservations.yml` writes to `/etc/default/kubelet`. On an
+already-joined node, run that playbook first; the role fails with a clear
+message if the flag is missing.
+
+### Done by hand on Proxmox
+
+None of this is in Ansible: the Proxmox host is not in the inventory. Run
+on the host as root. The design is in ADR 0001, "Proxmox API token".
+
+1. **A role, a user and a token with power over VM 201 only.** A
+   privilege-separated token gets the intersection of its user's permissions
+   and its own, so both get the role, on `/vms/201` only:
+
+   ```bash
+   pveum role add K8sGpuPower --privs "VM.Audit,VM.PowerMgmt"
+   pveum user add gpu-power@pve --comment "k8s gpu-power controller (VM 201 power only)"
+   pveum acl modify /vms/201 --users gpu-power@pve --roles K8sGpuPower
+   pveum user token add gpu-power@pve controller --privsep 1
+   pveum acl modify /vms/201 --tokens 'gpu-power@pve!controller' --roles K8sGpuPower
+   ```
+
+   `token add` prints the secret once. It goes straight into the `gpu-power`
+   SealedSecret in homelab-infra (`kubeseal`), never into a file in either
+   repo.
+
+2. **Check the token sees nothing else.**
+
+   ```bash
+   pveum user permissions 'gpu-power@pve!controller'
+   ```
+
+   Expect `/vms/201` with `VM.Audit` and `VM.PowerMgmt`, and no other path.
+
+3. **The CA for the controller to pin.** `/etc/pve/pve-root-ca.pem` is
+   public, not a secret. It goes in a ConfigMap next to the SealedSecret, so
+   the controller verifies TLS instead of skipping it.
+
+4. **Reachability from the cluster.** The controller runs on a Pi and calls
+   the API on port 8006. From a throwaway pod pinned to a Pi:
+
+   ```bash
+   kubectl run pve-reach --rm -it --restart=Never --image=curlimages/curl \
+     --overrides='{"spec":{"nodeSelector":{"kubernetes.io/arch":"arm64"}}}' \
+     -- curl -sS -o /dev/null -w '%{http_code}\n' -k https://<proxmox-host>:8006/api2/json/version
+   ```
+
+   `401` means the port is open and the API answered (there was no token).
+   A timeout means a firewall or VLAN rule between the cluster network and
+   the Proxmox host is in the way. `-k` is only for this check; the
+   controller pins the CA.
+
 ## Kubelet Resource Reservations
 
 The control plane global-OOM'd and the kernel killed `cilium-operator`:
@@ -545,6 +645,27 @@ capacity, and 3600m of CPU instead of 4.
 Runs one host at a time — restarting every kubelet at once would take all three
 NotReady together, and that includes the only control plane. Restarting a
 kubelet does not stop running containers.
+
+### Where the settings live
+
+In a kubelet drop-in, `/etc/kubernetes/kubelet.conf.d/50-reservations.conf`,
+read through `--config-dir` in `/etc/default/kubelet`. They are **not** in
+`/var/lib/kubelet/config.yaml`. They used to be, and the 1.31→1.36 upgrade
+wiped them on the control plane and both Pis: `kubeadm upgrade` regenerates
+that file from the cluster's `kubelet-config` ConfigMap. kubeadm never touches
+the drop-in directory, so nothing has to be re-applied after an upgrade. The
+decision is in
+[docs/adr/0002-kubelet-config-drop-ins.md](docs/adr/0002-kubelet-config-drop-ins.md).
+
+Check a node from the API, without logging in:
+
+```bash
+kubectl get nodes -o custom-columns='NAME:.metadata.name,CAPACITY:.status.capacity.memory,ALLOCATABLE:.status.allocatable.memory'
+```
+
+Allocatable should be about 1.5Gi below capacity on the Pis and the control
+plane, and about 3.5Gi below on the GPU worker. A gap of about 100Mi means the
+reservations are not applied.
 
 ### The node-name trap
 
