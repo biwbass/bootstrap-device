@@ -173,9 +173,11 @@ pveum user permissions 'gpu-power@pve!controller'   # expect only /vms/201
 
 - **Where it lives:** a SealedSecret in homelab-infra, in a `gpu-power`
   namespace, mounted only by the controller. It is sent as
-  `Authorization: PVEAPIToken=gpu-power@pve!controller=<uuid>`. Pin the
-  Proxmox CA (`/etc/pve/pve-root-ca.pem`) instead of disabling TLS
-  verification.
+  `Authorization: PVEAPIToken=gpu-power@pve!controller=<uuid>`. TLS is
+  verified, never disabled. *Amended 2026-12-01:* Proxmox now serves the API
+  on its own domain with a publicly trusted certificate, so the controller
+  verifies it with the system CA bundle. The original plan, pinning the
+  self-signed `/etc/pve/pve-root-ca.pem`, is no longer needed.
 - **Blast radius:** `VM.PowerMgmt` cannot be split. It also allows `stop`,
   `reset` and `suspend`. A leaked token can therefore cause a GPU outage, but
   it cannot read the VM's disk or console, or change its config. The
