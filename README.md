@@ -593,23 +593,27 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
 
    Expect `/vms/201` with `VM.Audit` and `VM.PowerMgmt`, and no other path.
 
-3. **The CA for the controller to pin.** `/etc/pve/pve-root-ca.pem` is
-   public, not a secret. It goes in a ConfigMap next to the SealedSecret, so
-   the controller verifies TLS instead of skipping it.
+3. **TLS.** The API is served on the Proxmox host's domain with a publicly
+   trusted certificate, so the controller verifies it with the system CA
+   bundle. Nothing is pinned and TLS is never skipped. Call the API by that
+   domain, not by address, or the certificate will not match.
 
-4. **Reachability from the cluster.** The controller runs on a Pi and calls
-   the API on port 8006. From a throwaway pod pinned to a Pi:
+4. **Reachability from the cluster.** The controller runs on a Pi. From a
+   throwaway pod pinned to a Pi:
 
    ```bash
    kubectl run pve-reach --rm -it --restart=Never --image=curlimages/curl \
      --overrides='{"spec":{"nodeSelector":{"kubernetes.io/arch":"arm64"}}}' \
-     -- curl -sS -o /dev/null -w '%{http_code}\n' -k https://<proxmox-host>:8006/api2/json/version
+     -- curl -sS -o /dev/null -w '%{http_code}\n' https://<proxmox-domain>:8006/api2/json/version
    ```
 
-   `401` means the port is open and the API answered (there was no token).
-   A timeout means a firewall or VLAN rule between the cluster network and
-   the Proxmox host is in the way. `-k` is only for this check; the
-   controller pins the CA.
+   No `-k`, so this checks what the controller needs: the domain resolves
+   from a pod, the port is open, and the certificate verifies. `401` means
+   all three work and the API answered (there was no token). A resolve error
+   means the cluster's DNS does not know the domain. A certificate error
+   means the name does not match the certificate. A timeout means a firewall
+   or VLAN rule between the cluster network and the Proxmox host is in the
+   way. If a reverse proxy serves the API on 443, drop `:8006`.
 
 ## Kubelet Resource Reservations
 
