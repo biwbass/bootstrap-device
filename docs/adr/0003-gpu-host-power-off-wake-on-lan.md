@@ -1,10 +1,11 @@
 # ADR 0003: Power off the GPU's Proxmox host when idle, wake it with Wake-on-LAN
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-02
 - **Builds on:** [ADR 0001](0001-gpu-worker-sleep-wake.md) (VM sleep and
   wake), which `gpu-power` implements and which went live on 2026-12-02
   (biwbass/homelab-infra#124)
+- **Implemented in:** biwbass/gpu-power#2
 
 ## Context
 
@@ -37,7 +38,7 @@ controller sends it, the same one that already decides power.
 | When the host powers off | After the VM has been `asleep` for `HOST_IDLE_GRACE` (default 30m; `0` turns stage 2 off), when nothing wants the node awake and no other guest is running on the host. |
 | How it powers off | The Proxmox API: `POST /nodes/{node}/status` with `command=shutdown`. Never `reboot`. |
 | How it powers on | A Wake-on-LAN magic packet, UDP to the limited broadcast address `255.255.255.255:9`, from the gpu-power pod using the Pi's host network. Resent until the API answers. |
-| How it tells the host is off | The API does not answer at all (connection refused or timeout). An HTTP error, such as a 401, means the host is up. |
+| How it tells the host is off | The API does not answer at all (connection refused or timeout). An HTTP error, such as a 401, means the host is up. In the `host-*` states an HTTP error means Proxmox is still booting or still stopping, and is not a fault. |
 | New states | `host-stopping`, `host-off`, `host-waking`, in the same Node label. |
 | Permissions | The existing token also gets `Sys.PowerMgmt` on `/nodes/<node>`, and `VM.Audit` on `/vms` so it can see other guests. |
 
@@ -178,8 +179,8 @@ The client still has no call for `stop`, `reset`, `forceStop` or a node
 
 ## Host side, by hand
 
-The Proxmox host is not managed by this repo. These steps go in the README's
-"Done by hand on Proxmox" when stage 2 is built:
+The Proxmox host is not managed by this repo. These steps are step 5 of the
+README's "Done by hand on Proxmox":
 
 ```bash
 pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
