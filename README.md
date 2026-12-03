@@ -489,9 +489,11 @@ ansible-playbook main.yml -i inventory/hosts.yml --limit gpu --check --diff
 ansible-playbook main.yml -i inventory/hosts.yml --limit gpu
 ```
 
-### Sleep and wake on demand (design)
+### Sleep and wake on demand
 
-Not built yet; today the VM is always on. The decision is in
+Live since 2026-12-02. The controller is
+[biwbass/gpu-power](https://github.com/biwbass/gpu-power), deployed from
+homelab-infra `apps/gpu-power`. The decision is in
 [docs/adr/0001-gpu-worker-sleep-wake.md](docs/adr/0001-gpu-worker-sleep-wake.md)
 (issue #61). In short:
 
@@ -510,9 +512,14 @@ Not built yet; today the VM is always on. The decision is in
   scrape targets are dropped, and three kube-state-metrics rules are replaced
   with copies that skip an asleep node. There are no silences.
 
-Until it exists, assume nothing about the node staying up. For maintenance
-on the VM once it does, set the annotation `power.homelab.internal/hold=awake`
-on the Node first.
+Assume nothing about the node staying up. For maintenance on the VM, set the
+annotation `power.homelab.internal/hold=awake` on the Node first.
+
+**Next: powering off the host too.** Proposed in
+[docs/adr/0003-gpu-host-power-off-wake-on-lan.md](docs/adr/0003-gpu-host-power-off-wake-on-lan.md).
+Once the VM has been asleep for a while, gpu-power shuts down the Proxmox
+host as well, and wakes it with Wake-on-LAN when GPU work arrives. Not built
+yet.
 
 ### Graceful node shutdown
 
