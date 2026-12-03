@@ -489,9 +489,11 @@ ansible-playbook main.yml -i inventory/hosts.yml --limit gpu --check --diff
 ansible-playbook main.yml -i inventory/hosts.yml --limit gpu
 ```
 
-### Sleep and wake on demand (design)
+### Sleep and wake on demand
 
-Not built yet; today the VM is always on. The decision is in
+Live since 2026-12-02. The controller is
+[biwbass/gpu-power](https://github.com/biwbass/gpu-power), deployed from
+homelab-infra `apps/gpu-power`. The decision is in
 [docs/adr/0001-gpu-worker-sleep-wake.md](docs/adr/0001-gpu-worker-sleep-wake.md)
 (issue #61). In short:
 
@@ -510,9 +512,14 @@ Not built yet; today the VM is always on. The decision is in
   scrape targets are dropped, and three kube-state-metrics rules are replaced
   with copies that skip an asleep node. There are no silences.
 
-Until it exists, assume nothing about the node staying up. For maintenance
-on the VM once it does, set the annotation `power.homelab.internal/hold=awake`
-on the Node first.
+Assume nothing about the node staying up. For maintenance on the VM, set the
+annotation `power.homelab.internal/hold=awake` on the Node first.
+
+**The host powers off too.** Decided in
+[docs/adr/0003-gpu-host-power-off-wake-on-lan.md](docs/adr/0003-gpu-host-power-off-wake-on-lan.md).
+Once the VM has been asleep for 30 minutes and no other guest runs, gpu-power
+shuts down the Proxmox host as well, and wakes it with Wake-on-LAN when GPU
+work arrives. It needs step 5 of "Done by hand on Proxmox" below.
 
 ### Graceful node shutdown
 
@@ -614,6 +621,29 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
    means the name does not match the certificate. A timeout means a firewall
    or VLAN rule between the cluster network and the Proxmox host is in the
    way. If a reverse proxy serves the API on 443, drop `:8006`.
+
+5. **Host power-off (ADR 0003).** gpu-power shuts the whole host down once
+   the VM has been asleep for 30 minutes, so the token needs two more
+   grants. `Sys.PowerMgmt` on the node lets it shut the host down.
+   `VM.Audit` on `/vms` lets it see every guest, so it won't shut the host
+   down under another one. The Proxmox node is `pve`:
+
+   ```bash
+   pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
+   pveum role add K8sGuestAudit --privs "VM.Audit"
+   pveum acl modify /nodes/pve --users gpu-power@pve --roles K8sGpuHost
+   pveum acl modify /nodes/pve --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
+   pveum acl modify /vms --users gpu-power@pve --roles K8sGuestAudit
+   pveum acl modify /vms --tokens 'gpu-power@pve!controller' --roles K8sGuestAudit
+   pveum user permissions 'gpu-power@pve!controller'
+   ```
+
+   Expect `/nodes/pve` with `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and
+   `/vms/201` as before. Then check that Wake-on-LAN works from a full
+   power-off: shut the host down from the UI and send a packet from a Pi
+   (`wakeonlan <host-mac>`). Finally, add `wol-mac` to the SealedSecret
+   (homelab-infra `apps/gpu-power/README.md`). That switches the host stage
+   on.
 
 ## Kubelet Resource Reservations
 
