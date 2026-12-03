@@ -626,20 +626,19 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
    the VM has been asleep for 30 minutes, so the token needs two more
    grants. `Sys.PowerMgmt` on the node lets it shut the host down.
    `VM.Audit` on `/vms` lets it see every guest, so it won't shut the host
-   down under another one. Replace `<node>` with the Proxmox node name
-   (`pve`):
+   down under another one. The Proxmox node is `pve`:
 
    ```bash
    pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
    pveum role add K8sGuestAudit --privs "VM.Audit"
-   pveum acl modify /nodes/<node> --users gpu-power@pve --roles K8sGpuHost
-   pveum acl modify /nodes/<node> --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
+   pveum acl modify /nodes/pve --users gpu-power@pve --roles K8sGpuHost
+   pveum acl modify /nodes/pve --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
    pveum acl modify /vms --users gpu-power@pve --roles K8sGuestAudit
    pveum acl modify /vms --tokens 'gpu-power@pve!controller' --roles K8sGuestAudit
    pveum user permissions 'gpu-power@pve!controller'
    ```
 
-   Expect `/nodes/<node>` with `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and
+   Expect `/nodes/pve` with `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and
    `/vms/201` as before. Then check that Wake-on-LAN works from a full
    power-off: shut the host down from the UI and send a packet from a Pi
    (`wakeonlan <host-mac>`). Finally, add `wol-mac` to the SealedSecret

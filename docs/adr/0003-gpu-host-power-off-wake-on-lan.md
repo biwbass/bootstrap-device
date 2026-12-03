@@ -40,7 +40,7 @@ controller sends it, the same one that already decides power.
 | How it powers on | A Wake-on-LAN magic packet, UDP to the limited broadcast address `255.255.255.255:9`, from the gpu-power pod using the Pi's host network. Resent until the API answers. |
 | How it tells the host is off | The API does not answer at all (connection refused or timeout). An HTTP error, such as a 401, means the host is up. In the `host-*` states an HTTP error means Proxmox is still booting or still stopping, and is not a fault. |
 | New states | `host-stopping`, `host-off`, `host-waking`, in the same Node label. |
-| Permissions | The existing token also gets `Sys.PowerMgmt` on `/nodes/<node>`, and `VM.Audit` on `/vms` so it can see other guests. |
+| Permissions | The existing token also gets `Sys.PowerMgmt` on `/nodes/pve`, and `VM.Audit` on `/vms` so it can see other guests. |
 
 ## 1. States
 
@@ -157,7 +157,7 @@ now. Revisit it if the host gains other guests.
 |---|---|---|
 | `/vms/201` | `VM.Audit`, `VM.PowerMgmt` | Unchanged |
 | `/vms` | `VM.Audit` | See other guests (guard 2). Read-only. |
-| `/nodes/<node>` | `Sys.PowerMgmt` | Shut the host down |
+| `/nodes/pve` | `Sys.PowerMgmt` | Shut the host down |
 
 The client still has no call for `stop`, `reset`, `forceStop` or a node
 `reboot`.
@@ -185,8 +185,8 @@ README's "Done by hand on Proxmox":
 ```bash
 pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
 pveum role add K8sGuestAudit --privs "VM.Audit"
-pveum acl modify /nodes/<node> --users gpu-power@pve --roles K8sGpuHost
-pveum acl modify /nodes/<node> --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
+pveum acl modify /nodes/pve --users gpu-power@pve --roles K8sGpuHost
+pveum acl modify /nodes/pve --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
 pveum acl modify /vms --users gpu-power@pve --roles K8sGuestAudit
 pveum acl modify /vms --tokens 'gpu-power@pve!controller' --roles K8sGuestAudit
 pveum user permissions 'gpu-power@pve!controller'
