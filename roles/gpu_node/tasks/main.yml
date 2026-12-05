@@ -16,3 +16,6 @@
 
 - name: Label the node as a GPU node
   ansible.builtin.import_tasks: node_label.yml
+
+- name: Turn on kubelet graceful node shutdown
+  ansible.builtin.import_tasks: graceful_shutdown.yml

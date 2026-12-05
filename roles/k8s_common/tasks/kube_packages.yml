@@ -19,9 +19,14 @@
 #   core:/stable:/v1.31/deb/Release.key  -> 200 (1738 bytes, ASCII-armoured)
 #
 # Fetched once on the control node and copied out, rather than once per host.
+#
+# check_mode: false, because --check would otherwise skip the download and the
+# copy below would fail on a missing file. It only writes a public key to /tmp
+# on the control node, so running it in --check changes nothing on a host.
 - name: Fetch Kubernetes apt signing key once
   delegate_to: localhost
   run_once: true
+  check_mode: false
   ansible.builtin.get_url:
     url: "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_series }}/deb/Release.key"
     dest: "/tmp/kubernetes-{{ kubernetes_series }}-release.key"

@@ -30,3 +30,31 @@
     name: gpu-power-limit.service
     state: restarted
   when: not ansible_check_mode
+
+# Before the kubelet restart below, so the kubelet sees the new
+# InhibitDelayMaxSec when it takes its lock. SIGHUP is how logind reloads its
+# config, and how the kubelet itself does it; restarting logind is not needed.
+- name: Reload logind for the kubelet inhibitor delay
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: systemctl kill --signal=SIGHUP systemd-logind
+  changed_when: true
+
+# Running containers survive a kubelet restart. The node may show NotReady for
+# a few seconds.
+- name: Restart kubelet for graceful shutdown
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: restarted
+
+# Checks the Node object, not systemd: a kubelet that cannot parse its config
+# crash-loops while systemd still calls it active.
+- name: Wait for the GPU node to report Ready
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/kubelet.conf wait
+    --for=condition=Ready node/{{ k8s_node_name }} --timeout=180s
+  changed_when: false
