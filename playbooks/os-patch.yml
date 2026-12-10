@@ -83,6 +83,8 @@
     - name: Group the reachable nodes
       ansible.builtin.group_by:
         key: os_patch_reachable
+      # group_by reports changed on every run; it changes nothing on a host.
+      changed_when: false
       when: not (os_patch_ping.unreachable | default(false))
 
     - name: Report a node that is down
