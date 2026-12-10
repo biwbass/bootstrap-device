@@ -148,7 +148,7 @@ openbao_backup_hours: [1, 7, 13, 19]
 openbao_backup_keep_local: 3
 openbao_backup_keep_remote: 28
 openbao_backup_nfs_host: nas.biwbass.xyz
-openbao_backup_nfs_export: /volume1/backups
+openbao_backup_nfs_export: /volume1/homelab-backups
 openbao_backup_nfs_subdir: openbao
 # resvport: the NAS rejects unprivileged source ports by default. soft: give up
 # on a dead NAS instead of hanging until the next reboot.

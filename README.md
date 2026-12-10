@@ -1348,7 +1348,7 @@ snapshot to the NAS over NFS, keeping 3 on the Mac and 28 (a week) on the NAS.
 Before the first run:
 
 - Apply homelab-infra's `openbao/`, which creates the `snapshot` AppRole.
-- In DSM, add an NFS permission for the Mac on the `backups` shared folder, like
+- In DSM, add an NFS permission for the Mac on the `homelab-backups` shared folder, like
   the control plane's.
 - `bao login -method=oidc` on the machine running Ansible. The playbook uses it
   once, to give the Mac a credential that can only read snapshots.
