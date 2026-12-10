@@ -1,0 +1,31 @@
+#!/bin/sh
+# Managed by playbooks/openbao.yml -- do not edit by hand.
+#
+# Copies the Mac's TLS certificate to where OpenBao can read it, and tells a
+# running OpenBao to reload it. Prints "updated" only when something changed.
+set -eu
+umask 077
+
+src_cert={{ openbao_tls_cert_src | quote }}
+src_key={{ openbao_tls_key_src | quote }}
+dir={{ (openbao_home ~ '/tls') | quote }}
+
+if cmp -s "$src_cert" "$dir/fullchain.pem" && cmp -s "$src_key" "$dir/privkey.pem"; then
+  exit 0
+fi
+
+# The two files arrive separately, so the watch can fire between them. Never
+# install a certificate and key that do not belong together.
+cert_pub=$(/usr/bin/openssl x509 -in "$src_cert" -noout -pubkey)
+key_pub=$(/usr/bin/openssl pkey -in "$src_key" -pubout)
+if [ "$cert_pub" != "$key_pub" ]; then
+  echo "certificate and key do not match; keeping the installed pair" >&2
+  exit 1
+fi
+
+install -o root -g {{ openbao_group }} -m 0640 "$src_cert" "$dir/fullchain.pem"
+install -o root -g {{ openbao_group }} -m 0640 "$src_key" "$dir/privkey.pem"
+echo updated
+
+# Not loaded yet on a first install, which is fine.
+/bin/launchctl kill HUP system/{{ openbao_label }} 2>/dev/null || true

@@ -104,3 +104,35 @@ vm_runner_boot_timeout: 600
 # it stops trying and waits for a person.
 vm_runner_net_timeout: 120
 vm_runner_max_net_failures: 3
+
+# ---------------------------------------------------------------------------
+# OpenBao (playbooks/openbao.yml): the secrets server, run natively on this Mac
+# so it does not share a failure domain with the cluster it serves.
+# ---------------------------------------------------------------------------
+openbao_hostname: openbao.jordanthomas.site
+
+# The PEM certificate chain and private key on the Mac that cover
+# openbao_hostname, as delivered by the router's ACME client. A root daemon
+# watches both and copies them to OpenBao when they change.
+openbao_tls_cert_dir: /opt/certs/incoming/jordanthomas.site
+openbao_tls_cert_src: "{{ openbao_tls_cert_dir }}/fullchain.pem"
+openbao_tls_key_src: "{{ openbao_tls_cert_dir }}/key.pem"
+
+# Unprivileged, hidden, no login shell, with a group of its own: `staff` would
+# let every local account read the seal key. 398 must be free for both.
+openbao_user: _openbao
+openbao_uid: 398
+openbao_group: _openbao
+openbao_gid: 398
+
+openbao_home: /opt/openbao
+openbao_label: local.homelab.openbao
+openbao_cert_reload_label: local.homelab.openbao-cert-reload
+openbao_port: 8200
+
+# `brew install openbao` provides this. The playbook copies it to a root-owned
+# path, so `brew upgrade` changes nothing until the playbook is rerun.
+openbao_brew_bin: /opt/homebrew/opt/openbao/bin/bao
+
+# Names the seal key inside OpenBao. It only changes when the key is rotated.
+openbao_seal_key_id: "20261209-1"

@@ -1,0 +1,32 @@
+# Managed by playbooks/openbao.yml -- do not edit by hand.
+ui           = true
+pid_file     = "{{ openbao_home }}/run/openbao.pid"
+api_addr     = "https://{{ openbao_hostname }}:{{ openbao_port }}"
+# Single node: the cluster port never needs to leave the Mac.
+cluster_addr = "https://localhost:{{ openbao_port + 1 }}"
+
+storage "raft" {
+  path    = "{{ openbao_home }}/data"
+  node_id = "{{ inventory_hostname }}"
+}
+
+listener "tcp" {
+  address         = "[::]:{{ openbao_port }}"
+  cluster_address = "localhost:{{ openbao_port + 1 }}"
+  tls_cert_file   = "{{ openbao_home }}/tls/fullchain.pem"
+  tls_key_file    = "{{ openbao_home }}/tls/privkey.pem"
+}
+
+# Unseals itself at start from a key file only root and OpenBao can read.
+seal "static" {
+  current_key_id = "{{ openbao_seal_key_id }}"
+  current_key    = "file://{{ openbao_home }}/seal/seal.key"
+}
+
+# Declared here because OpenBao refuses to create audit devices through the API
+# by default. It is on from the first request.
+audit "file" "file" {
+  options {
+    file_path = "{{ openbao_home }}/logs/audit.log"
+  }
+}

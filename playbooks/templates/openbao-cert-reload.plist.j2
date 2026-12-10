@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by playbooks/openbao.yml — do not edit by hand. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{{ openbao_cert_reload_label }}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{ openbao_home }}/bin/cert-reload</string>
+    </array>
+
+    <key>WatchPaths</key>
+    <array>
+        <string>{{ openbao_tls_cert_src }}</string>
+        <string>{{ openbao_tls_key_src }}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/openbao-cert-reload.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/openbao-cert-reload.log</string>
+</dict>
+</plist>
