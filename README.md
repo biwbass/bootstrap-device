@@ -1340,6 +1340,44 @@ Logs, including the audit log, are in `/opt/openbao/logs` (needs `sudo`).
 Renewed certificates are picked up automatically. After `brew upgrade openbao`,
 rerun the playbook to install the new binary.
 
+### Backups
+
+`playbooks/openbao-backup.yml` snapshots OpenBao every 6 hours and copies each
+snapshot to the NAS over NFS, keeping 3 on the Mac and 28 (a week) on the NAS.
+
+Before the first run:
+
+- Apply homelab-infra's `openbao/`, which creates the `snapshot` AppRole.
+- In DSM, add an NFS permission for the Mac on the `backups` shared folder, like
+  the control plane's.
+- `bao login -method=oidc` on the machine running Ansible. The playbook uses it
+  once, to give the Mac a credential that can only read snapshots.
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/openbao-backup.yml -K
+```
+
+Each run takes a snapshot and fails if it does not reach the NAS. Scheduled runs
+log to `/opt/openbao/logs/snapshot.log`.
+
+#### Restoring
+
+A snapshot is only readable with the **seal key** that was in use when it was
+taken. On a rebuilt Mac:
+
+1. Put the saved key back before installing, so the playbook does not make a new
+   one:
+   ```bash
+   sudo mkdir -p /opt/openbao/seal
+   echo '<base64 from the password manager>' | base64 -d | sudo tee /opt/openbao/seal/seal.key >/dev/null
+   ```
+2. Run `playbooks/openbao.yml`, then `bao operator init` on the empty server.
+3. With the new root token it prints:
+   `bao operator raft snapshot restore -force <file>.snap`
+4. Log in as before. The restored data replaces the new keys and token.
+
+This has not been rehearsed yet.
+
 ## What Gets Configured
 
 ### System Setup

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by playbooks/openbao-backup.yml — do not edit by hand. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{{ openbao_backup_label }}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{ openbao_home }}/bin/snapshot</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <array>
+{% for hour in openbao_backup_hours %}
+        <dict>
+            <key>Hour</key>
+            <integer>{{ hour }}</integer>
+            <key>Minute</key>
+            <integer>15</integer>
+        </dict>
+{% endfor %}
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>{{ openbao_home }}/logs/snapshot.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{ openbao_home }}/logs/snapshot.log</string>
+</dict>
+</plist>

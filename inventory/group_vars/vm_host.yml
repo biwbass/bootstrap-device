@@ -138,3 +138,20 @@ openbao_brew_bin: /opt/homebrew/opt/openbao/bin/bao
 
 # Names the seal key inside OpenBao. It only changes when the key is rotated.
 openbao_seal_key_id: "20261209-1"
+
+# Snapshots of OpenBao's data (playbooks/openbao-backup.yml), every 6 hours,
+# copied to the NAS over NFS. NFS for the same reason as the etcd snapshots: DSM
+# only gives SSH to administrators. The export must allow this Mac.
+openbao_backup_dir: "{{ openbao_home }}/backup"
+openbao_backup_label: local.homelab.openbao-snapshot
+openbao_backup_hours: [1, 7, 13, 19]
+openbao_backup_keep_local: 3
+openbao_backup_keep_remote: 28
+openbao_backup_nfs_host: nas.biwbass.xyz
+openbao_backup_nfs_export: /volume1/backups
+openbao_backup_nfs_subdir: openbao
+# resvport: the NAS rejects unprivileged source ports by default. soft: give up
+# on a dead NAS instead of hanging until the next reboot.
+openbao_backup_nfs_options: "resvport,nolocks,soft,timeo=150,retrans=3"
+# The AppRole created by openbao/backup.tf in homelab-infra.
+openbao_backup_role: snapshot
