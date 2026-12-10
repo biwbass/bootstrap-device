@@ -14,6 +14,23 @@
     name: containerd
     state: restarted
 
+- name: Reload systemd for the GPU power limit
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# Re-runs the oneshot with the new script or wattage. Changing the limit on a
+# running card is safe: it takes effect at once, without a reboot, and
+# running workloads keep running.
+- name: Apply the GPU power limit
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: gpu-power-limit.service
+    state: restarted
+  when: not ansible_check_mode
+
 # Before the kubelet restart below, so the kubelet sees the new
 # InhibitDelayMaxSec when it takes its lock. SIGHUP is how logind reloads its
 # config, and how the kubelet itself does it; restarting logind is not needed.
