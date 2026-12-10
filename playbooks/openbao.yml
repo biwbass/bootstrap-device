@@ -15,11 +15,11 @@
 #   - the server's LaunchDaemon, and a root one that picks up renewed certificates
 #   - log rotation, and system sleep off
 #
-# WHAT IT NEEDS FIRST (checked below, not installed here)
+# WHAT IT NEEDS FIRST (checked below)
 #
-#   - `brew install openbao`
-#   - openbao_tls_cert_src and openbao_tls_key_src in
-#     inventory/group_vars/vm_host.yml
+#   - Homebrew (OpenBao itself is installed if missing)
+#   - the certificate and key named by openbao_tls_cert_src and
+#     openbao_tls_key_src in inventory/group_vars/vm_host.yml
 - name: Install OpenBao
   hosts: vm_host
   become: true
@@ -38,6 +38,13 @@
           openbao_tls_cert_src and openbao_tls_key_src in
           inventory/group_vars/vm_host.yml.
 
+    # Homebrew refuses to run as root.
+    - name: Install OpenBao with Homebrew if it is missing
+      ansible.builtin.command:
+        argv: ["{{ openbao_brew }}", install, openbao]
+        creates: "{{ openbao_brew_bin }}"
+      become: false
+
     - name: Check the prerequisites
       ansible.builtin.stat:
         path: "{{ item }}"
@@ -51,12 +58,35 @@
       ansible.builtin.assert:
         that: item.stat.exists
         fail_msg: >-
-          {{ item.item }} does not exist. The binary comes from
-          `brew install openbao`; the certificate and key from the router's ACME
-          upload.
+          {{ item.item }} does not exist. The binary comes from Homebrew's
+          openbao; the certificate and key from the router's ACME upload.
       loop: "{{ openbao_prereqs.results }}"
       loop_control:
         label: "{{ item.item }}"
+
+    # macOS allows two accounts to share an ID, so check before creating.
+    - name: Look for accounts already using the service IDs
+      ansible.builtin.command:
+        argv: [dscl, ., -search, "{{ item.path }}", "{{ item.key }}", "{{ item.id }}"]
+      loop:
+        - { path: /Users, key: UniqueID, id: "{{ openbao_uid }}", name: "{{ openbao_user }}" }
+        - { path: /Groups, key: PrimaryGroupID, id: "{{ openbao_gid }}", name: "{{ openbao_group }}" }
+      loop_control:
+        label: "{{ item.path }} {{ item.id }}"
+      register: openbao_ids
+      changed_when: false
+
+    - name: Require the IDs to be free or already ours
+      ansible.builtin.assert:
+        that: >-
+          item.stdout | regex_findall('(?m)^(\S+)\s+' ~ item.item.key)
+          | difference([item.item.name]) | length == 0
+        fail_msg: >-
+          ID {{ item.item.id }} is taken. Pick a free openbao_uid / openbao_gid
+          in inventory/group_vars/vm_host.yml. {{ item.stdout }}
+      loop: "{{ openbao_ids.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
 
     - name: Create the service group
       ansible.builtin.group:

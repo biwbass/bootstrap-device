@@ -130,8 +130,9 @@ openbao_label: local.homelab.openbao
 openbao_cert_reload_label: local.homelab.openbao-cert-reload
 openbao_port: 8200
 
-# `brew install openbao` provides this. The playbook copies it to a root-owned
-# path, so `brew upgrade` changes nothing until the playbook is rerun.
+# The playbook installs openbao with Homebrew if this is missing, then copies it
+# to a root-owned path, so `brew upgrade` changes nothing until it is rerun.
+openbao_brew: /opt/homebrew/bin/brew
 openbao_brew_bin: /opt/homebrew/opt/openbao/bin/bao
 
 # Names the seal key inside OpenBao. It only changes when the key is rotated.

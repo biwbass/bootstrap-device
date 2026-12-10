@@ -1295,7 +1295,7 @@ nothing in the cluster reads from it yet. It is not in `main.yml`.
 
 ### Prerequisites
 
-- `brew install openbao`
+- Homebrew. The playbook installs OpenBao if it is missing.
 - A certificate and key on the Mac that cover `openbao_hostname`:
   `fullchain.pem` and `key.pem` in `openbao_tls_cert_dir`
   (`inventory/group_vars/vm_host.yml`).
