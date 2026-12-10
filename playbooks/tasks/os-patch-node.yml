@@ -41,6 +41,15 @@
     path: /var/run/reboot-required
   register: _os_patch_reboot_file
 
+# Every use of os_patch_reboot has a default('auto'), the message included:
+# fail_msg is templated even when the assert passes, so a bare
+# {{ os_patch_reboot }} there fails the run whenever -e is not given.
+- name: Assert os_patch_reboot is a known mode
+  ansible.builtin.assert:
+    that: os_patch_reboot | default('auto') in ['auto', 'always', 'never']
+    fail_msg: "os_patch_reboot must be auto, always or never, not {{ os_patch_reboot | default('auto') }}."
+    quiet: true
+
 - name: Work out what this node needs
   vars:
     _mode: "{{ os_patch_reboot | default('auto') }}"
@@ -60,12 +69,6 @@
          or _mode == 'auto' and (_os_patch_reboot_file.stat.exists or _boot_pkgs | length > 0) }}
     os_patch_reboot_left: >-
       {{ _mode == 'never' and (_os_patch_reboot_file.stat.exists or _boot_pkgs | length > 0) }}
-
-- name: Assert os_patch_reboot is a known mode
-  ansible.builtin.assert:
-    that: os_patch_reboot | default('auto') in ['auto', 'always', 'never']
-    fail_msg: "os_patch_reboot must be auto, always or never, not {{ os_patch_reboot }}."
-    quiet: true
 
 - name: Show the plan for this node
   ansible.builtin.debug:
