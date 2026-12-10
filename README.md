@@ -1437,7 +1437,18 @@ taken. On a rebuilt Mac:
    `bao operator raft snapshot restore -force <file>.snap`
 4. Log in as before. The restored data replaces the new keys and token.
 
-This has not been rehearsed yet.
+##### Rehearsing
+
+`scripts/openbao-restore-test.sh <file>.snap` restores a snapshot into a
+throwaway OpenBao on your own machine and deletes it afterwards. It asks for the
+seal key, then optionally the recovery keys to list the secret names. The real
+server is not touched. It needs `bao` and `jq`, and your sudo password: the
+restored data only starts if it can write its audit log under
+`/opt/openbao/logs`, so the script creates that folder and removes it again.
+Run it somewhere other than the Mac hosting OpenBao.
+
+It checks the snapshot and the keys, not the rebuild steps above, which have not
+been rehearsed.
 
 ## What Gets Configured
 
