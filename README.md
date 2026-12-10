@@ -250,7 +250,7 @@ working when things are broken:
   `crictl` talks to containerd directly.
 - **It is a systemd timer on the host, not a CronJob in the cluster.** A backup
   that needs the cluster healthy in order to run is not a backup.
-- **It verifies before keeping.** `etcdctl snapshot status` parses the file and
+- **It verifies before keeping.** `etcdutl snapshot status` parses the file and
   checks its hash, and the script refuses to keep a snapshot reporting zero
   keys. The difference between having a backup and having a file is whether
   anything ever checked.
@@ -286,7 +286,7 @@ the shared folder, Edit → NFS Permissions → Create:
   cannot write, which surfaces as probe exit 11 or 12 rather than a mount
   failure.
 
-Snapshots are ~3 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
+Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
 3 kept locally as staging, 28 kept remotely (a week).
 
 Note snapshot size tracks etcd's **file** size, not its live data — a snapshot
@@ -340,15 +340,15 @@ live one. To recover a control plane:
    left in place still runs.
 3. Restore into a fresh directory:
    ```bash
-   etcdctl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
+   etcdutl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
    ```
 4. Move the old data dir aside and put the restored one at `/var/lib/etcd`.
-5. Move the manifests back. The kubelet restarts etcd and the apiserver against
-   the restored data.
-6. Restore the PKI **before** starting the apiserver, from the `pki-<ts>.tar.gz`
+5. Restore the PKI **before** starting the apiserver, from the `pki-<ts>.tar.gz`
    matching the snapshot: `tar xzf pki-<ts>.tar.gz -C /etc/kubernetes`. Skipping
    this is the difference between a cluster that comes back and one that holds
    the right data while nothing can authenticate.
+6. Move the manifests back. The kubelet restarts etcd and the apiserver against
+   the restored data.
 7. If encryption at rest is on, the restored data is still ciphertext — the
    apiserver needs the same key from `inventory/vault/etcd_encryption.yml` to
    read it. Restoring onto a rebuilt control plane means running the encryption
