@@ -10,11 +10,21 @@ each playbook does. The GitOps side (Argo CD apps) is in
   or comments. Name hosts (`gpu.k8s.internal`) or roles ("the cluster
   network", "the Proxmox host") instead. Before committing or posting, grep
   the diff and the text for `([0-9]{1,3}\.){3}[0-9]{1,3}`.
-- **No secrets, tokens, emails or personal paths.** Secrets go through Ansible
-  Vault (`inventory/vault/`, passed explicitly) or SealedSecrets in
-  homelab-infra.
+- **No emails or personal paths.**
 - If one slips into a pushed commit, rewrite the branch before the PR merges,
   and say so.
+
+## Secrets stay out of git
+
+- **Never commit a secret, in any form,** including encrypted ones
+  (SealedSecrets, SOPS, new Ansible Vault files). This covers passwords,
+  tokens, private keys and webhook URLs.
+- **Secrets live in OpenBao.** The cluster reads them through `ExternalSecret`
+  resources in homelab-infra, so git holds only references.
+- The existing Ansible Vault files in `inventory/vault/` are left over, pending
+  a decision in biwbass/homelab-infra#90. Don't add to them.
+- If a secret reaches a pushed commit, say so right away and rotate it.
+  Rewriting history is not enough.
 
 ## Access to machines
 
