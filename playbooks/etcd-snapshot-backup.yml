@@ -50,7 +50,7 @@
       ansible.builtin.shell: |
         set -o pipefail
         MNT=$(mktemp -d)
-        trap 'umount "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null' EXIT
+        trap 'umount -f -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null' EXIT
         mount -t nfs -o {{ etcd_snapshot_nfs_options }} \
           {{ etcd_snapshot_nfs_host }}:{{ etcd_snapshot_nfs_export }} "$MNT" || exit 10
         mkdir -p "$MNT/{{ etcd_snapshot_nfs_subdir }}" || exit 11
