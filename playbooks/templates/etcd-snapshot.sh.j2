@@ -130,8 +130,10 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
 
   # Always unmount on the way out, including on failure. A left-behind mount
   # makes the next run look like it succeeded against a stale handle, and a
-  # hung NFS mount on the control plane is its own problem.
-  nfs_cleanup() { umount "$NFS_MOUNTPOINT" 2>/dev/null || true; }
+  # hung NFS mount on the control plane is its own problem. -f -l so the
+  # cleanup itself can't hang on a dead server: the mount is detached at once
+  # and torn down when the last user lets go.
+  nfs_cleanup() { umount -f -l "$NFS_MOUNTPOINT" 2>/dev/null || true; }
 
   mount -t nfs -o "$NFS_OPTIONS" "${NFS_HOST}:${NFS_EXPORT}" "$NFS_MOUNTPOINT" \
     || die "cannot mount ${NFS_HOST}:${NFS_EXPORT} -- snapshot is staged locally but NOT off-host"

@@ -116,7 +116,14 @@ etcd_snapshot_nfs_host: nas.biwbass.xyz
 etcd_snapshot_nfs_export: /volume1/homelab-backups
 etcd_snapshot_nfs_subdir: etcd
 etcd_snapshot_nfs_mountpoint: /mnt/etcd-snapshots
-# hard so a copy blocks and retries rather than failing half-written if the NAS
-# blips; nolock because no file locking is needed and lockd adds another moving
-# part; the timeouts keep a dead NAS from wedging the run indefinitely.
-etcd_snapshot_nfs_options: "hard,nolock,timeo=150,retrans=3,noatime"
+# soft, not hard. On a hard mount timeo/retrans only decide when the kernel logs
+# "server not responding": the I/O itself retries forever, in uninterruptible
+# sleep, and takes the umount and anything that walks mounts (kubelet disk
+# stats, df) down with it. That is how a dead NAS can wedge the control plane
+# (bootstrap-device#47). soft returns EIO after retrans tries instead, and a
+# copy cut short that way is caught by the script: it copies to a .partial name,
+# renames, then checks the size at the far end. nolock: no file locking is
+# needed, and lockd is another moving part.
+etcd_snapshot_nfs_options: "soft,nolock,timeo=150,retrans=3,noatime"
+# systemd kills a run that takes longer than this (TimeoutStartSec=).
+etcd_snapshot_timeout: 15min

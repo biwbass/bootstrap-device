@@ -9,6 +9,11 @@ Wants=containerd.service
 [Service]
 Type=oneshot
 ExecStart={{ etcd_snapshot_script }}
+# A oneshot has no start timeout by default, so a stuck run would sit there
+# until the next reboot and every later timer firing would be skipped. A normal
+# run takes seconds. The soft NFS mount is what makes the kill land: a process
+# blocked on a hard mount ignores SIGKILL.
+TimeoutStartSec={{ etcd_snapshot_timeout }}
 # The snapshot briefly holds a read transaction on etcd; being nice keeps it
 # from competing with the apiserver on a small control plane.
 Nice=10
