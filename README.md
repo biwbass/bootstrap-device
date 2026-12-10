@@ -250,18 +250,43 @@ working when things are broken:
   `crictl` talks to containerd directly.
 - **It is a systemd timer on the host, not a CronJob in the cluster.** A backup
   that needs the cluster healthy in order to run is not a backup.
-- **It verifies before keeping.** `etcdctl snapshot status` parses the file and
+- **It verifies before keeping.** `etcdutl snapshot status` parses the file and
   checks its hash, and the script refuses to keep a snapshot reporting zero
   keys. The difference between having a backup and having a file is whether
   anything ever checked.
 
-Remote shipping **enables itself only once the SSH key actually works**. If the
-key is not yet installed on the far end, the playbook says so loudly and prints
-the public key to install, rather than writing config that would leave a timer
-looking healthy in `systemctl list-timers` while every run silently failed to
-leave the host.
+Remote shipping goes over **NFS, not scp or rsync**. DSM only grants SSH to
+accounts in the `administrators` group, so an SSH-based copy would mean parking
+a key on the control plane that grants NAS admin — on the machine most exposed
+to the cluster, and the same NAS that serves the directory. An NFS export
+restricted to this host's IP needs no account and stores no credential at all.
 
-Snapshots are ~3 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
+rsync was considered and rejected for this specific job: its advantage is delta
+transfer, and every snapshot is a new gzipped file with a fresh timestamped
+name, so there is nothing to diff against. It would still need a password in a
+secrets file, which is the thing NFS avoids.
+
+Shipping **enables itself only once the export demonstrably works** — the
+playbook mounts it and writes a probe file rather than merely checking the port
+answers, because "NFS is running" says nothing about whether this host is
+allowed in or the export is writable, and both fail silently at 06:00
+otherwise. Until it passes, the playbook says so loudly and reports the probe's
+exit code (10 = could not mount, 11/12 = mounted but not writable, usually the
+export's squash setting).
+
+### Setting up the export on the NAS
+
+In DSM: Control Panel → File Services → NFS → **Enable NFS service**. Then on
+the shared folder, Edit → NFS Permissions → Create:
+
+- **Hostname/IP**: the control plane's address only
+- **Privilege**: Read/Write
+- **Squash**: `No mapping`. This is the setting that catches people — the
+  default maps all users to guest, so the snapshot script runs as root and
+  cannot write, which surfaces as probe exit 11 or 12 rather than a mount
+  failure.
+
+Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
 3 kept locally as staging, 28 kept remotely (a week).
 
 Note snapshot size tracks etcd's **file** size, not its live data — a snapshot
@@ -269,6 +294,38 @@ copies free pages too. This cluster once sat at 740 MiB `dbSize` against 15 MiB
 of real data, which would have made every snapshot 50x larger than necessary.
 Check with `etcdctl endpoint status --write-out=json` and compare `dbSize`
 against `dbSizeInUse`; if the gap is large, `etcdctl defrag` reclaims it.
+
+### What ships alongside each snapshot
+
+Three files share a timestamp on every run:
+
+| File | Why |
+| --- | --- |
+| `etcd-<ts>.db.gz` | The snapshot itself |
+| `pki-<ts>.tar.gz` | `/etc/kubernetes/pki` — **required to make the snapshot restorable** |
+| `sealed-secrets-keys-<ts>.yaml` | The Sealed Secrets controller key |
+
+**The PKI is not optional.** An etcd snapshot restores *data*, but every
+ServiceAccount token inside it was signed by `sa.key`, and every kubelet and
+admin certificate by `ca.key` — neither of which is in the snapshot, because
+both live on the filesystem. Restore a snapshot onto a control plane with a
+freshly generated CA and you get a cluster holding all the right data in which
+nothing can authenticate and no node can rejoin. They share a timestamp so the
+matching pair is obvious at 3am.
+
+The Sealed Secrets key is shipped because losing it makes every SealedSecret in
+git permanently undecryptable. It is technically already inside the snapshot —
+it is a Secret in `kube-system` — but recovering it that way means restoring
+etcd first *and* having the at-rest encryption key to hand. The direct copy
+turns a three-step recovery into one step. Its export is best-effort by design:
+it is the only part of the run that needs a working apiserver, and a snapshot
+taken while the API is down is exactly the snapshot worth keeping, so a failure
+there never fails the run.
+
+Both are pruned on the same retention as the snapshots, and both are written
+mode 0600. Treat the export as a secret store: it holds CA private keys, the
+Sealed Secrets key, and etcd snapshots whose ConfigMaps are plaintext. The
+IP-restricted export and `No mapping` squash are doing real work.
 
 ### Restoring
 
@@ -283,12 +340,16 @@ live one. To recover a control plane:
    left in place still runs.
 3. Restore into a fresh directory:
    ```bash
-   etcdctl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
+   etcdutl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
    ```
 4. Move the old data dir aside and put the restored one at `/var/lib/etcd`.
-5. Move the manifests back. The kubelet restarts etcd and the apiserver against
+5. Restore the PKI **before** starting the apiserver, from the `pki-<ts>.tar.gz`
+   matching the snapshot: `tar xzf pki-<ts>.tar.gz -C /etc/kubernetes`. Skipping
+   this is the difference between a cluster that comes back and one that holds
+   the right data while nothing can authenticate.
+6. Move the manifests back. The kubelet restarts etcd and the apiserver against
    the restored data.
-6. If encryption at rest is on, the restored data is still ciphertext — the
+7. If encryption at rest is on, the restored data is still ciphertext — the
    apiserver needs the same key from `inventory/vault/etcd_encryption.yml` to
    read it. Restoring onto a rebuilt control plane means running the encryption
    playbook with that vault file **before** expecting Secrets to be readable.
