@@ -4,6 +4,8 @@
 - **Date:** 2026-11-21
 - **Issue:** #61 (follows #57; host side in #60; cluster side in
   biwbass/homelab-infra#93)
+- **Extended by:** [ADR 0003](0003-gpu-host-power-off-wake-on-lan.md), which
+  also powers off the Proxmox host
 
 ## Context
 
