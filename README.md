@@ -289,6 +289,19 @@ the shared folder, Edit → NFS Permissions → Create:
 Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
 3 kept locally as staging, 28 kept remotely (a week).
 
+### App backup folders on the same export
+
+Cluster apps that back themselves up to the NAS use this export too, each in
+its own folder. The export admits only the control plane, so their backup pods
+are pinned there and mount only their own folder, never the etcd snapshots and
+CA keys at the export root. Today that is n8n's nightly `pg_dump` (homelab-infra
+`apps/n8n/manifests/backup.yaml`).
+
+The folders are listed in `nas_backup_app_dirs` in
+`inventory/group_vars/control_plane/vars.yml`, with the uid, gid and mode each
+app's pod writes as. This playbook creates them, or fixes their owner and mode,
+once its NFS probe passes. To add an app, add an entry and re-run the playbook.
+
 Note snapshot size tracks etcd's **file** size, not its live data — a snapshot
 copies free pages too. This cluster once sat at 740 MiB `dbSize` against 15 MiB
 of real data, which would have made every snapshot 50x larger than necessary.

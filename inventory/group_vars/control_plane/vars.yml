@@ -127,3 +127,18 @@ etcd_snapshot_nfs_mountpoint: /mnt/etcd-snapshots
 etcd_snapshot_nfs_options: "soft,nolock,timeo=150,retrans=3,noatime"
 # systemd kills a run that takes longer than this (TimeoutStartSec=).
 etcd_snapshot_timeout: 15min
+
+# Folders on the same export for cluster apps that back themselves up there,
+# created by playbooks/etcd-snapshot-backup.yml once its probe passes. An app's
+# pod mounts only its own folder (an NFS volume pinned to this node, the only
+# host the export admits), never the export root beside the etcd snapshots and
+# CA keys. owner/group are the uid/gid the app's pod writes as; the export's
+# squash is "No mapping", so they reach the NAS unchanged.
+nas_backup_app_dirs:
+  # homelab-infra apps/n8n/manifests/backup.yaml: nightly pg_dump, as the
+  # postgres:alpine image's user.
+  - name: n8n
+    owner: 70
+    group: 70
+    mode: "0700"
+nas_backup_setup_mountpoint: /mnt/nas-backup-setup

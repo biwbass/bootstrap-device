@@ -71,6 +71,49 @@
       ansible.builtin.set_fact:
         etcd_snapshot_remote_enabled: "{{ etcd_snapshot_nfs_probe.rc == 0 }}"
 
+    # Folders for cluster apps that back up to the same export (see
+    # nas_backup_app_dirs). Mounted only for these tasks, at its own mountpoint,
+    # so it never collides with the snapshot script's mount. The mount and
+    # unmount also run in --check mode, so a dry run reports the folders as they
+    # really are instead of the empty local mountpoint.
+    - name: Create the per-app backup folders on the export
+      when:
+        - (etcd_snapshot_nfs_probe.rc | default(1)) == 0
+        - nas_backup_app_dirs | length > 0
+      become: true
+      become_method: ansible.builtin.sudo
+      block:
+        - name: Mount the export for the folder setup
+          ansible.builtin.shell: |
+            set -o pipefail
+            mkdir -p {{ nas_backup_setup_mountpoint }}
+            mountpoint -q {{ nas_backup_setup_mountpoint }} || \
+              mount -t nfs -o {{ etcd_snapshot_nfs_options }} \
+                {{ etcd_snapshot_nfs_host }}:{{ etcd_snapshot_nfs_export }} \
+                {{ nas_backup_setup_mountpoint }}
+          args:
+            executable: /bin/bash
+          changed_when: false
+          check_mode: false
+
+        - name: Ensure each app's folder exists with its owner and mode
+          ansible.builtin.file:
+            path: "{{ nas_backup_setup_mountpoint }}/{{ item.name }}"
+            state: directory
+            owner: "{{ item.owner }}"
+            group: "{{ item.group }}"
+            mode: "{{ item.mode }}"
+          loop: "{{ nas_backup_app_dirs }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+      always:
+        - name: Unmount the export after the folder setup
+          ansible.builtin.command: umount -f -l {{ nas_backup_setup_mountpoint }}
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
     - name: Install the snapshot script
       become: true
       become_method: ansible.builtin.sudo
