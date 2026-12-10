@@ -1080,35 +1080,61 @@ For builds, configure the mirror on buildx instead, per workflow:
 
 ## Argo CD Repository Access
 
-Argo CD clones `homelab-infra` over **SSH with a read-only deploy key**, not
-anonymously over https. That is what allows the repository to be private.
+Argo CD clones `homelab-infra` over **https as a dedicated, read-only GitHub
+App**, not anonymously. That is what allows the repository to be private. It
+replaced an SSH deploy key. The `biwbass` org can turn deploy keys off for every
+repository at once, and that happened when the repository was transferred in.
+homelab-infra's `docs/argocd-github-app.md` has the full design.
 
-Two things had to change for that, and both are easy to miss:
+The App holds exactly **Contents: read** and **Metadata: read**, on selected
+repositories only. It is deliberately not ARC's App. Argo CD signs a JWT with
+the App's private key and exchanges it for a one-hour installation token by
+itself, so nothing needs rotating by hand. The App's client secret is no use
+here: it only works in the browser sign-in flow, not for installation tokens.
 
-- **The credential cannot live in the repository it unlocks.** Argo CD needs it
-  before it can read anything, so it is created here — by
-  `roles/k8s_control_plane/tasks/argocd.yml`, from
-  `inventory/vault/argocd_repo_key.yml`, **before** root-app is applied. Applied
-  the other way round, root-app lands, fails to clone, and the cluster sits in a
-  broken GitOps state.
+The credential lives in **OpenBao**, at `secret/argocd/github-app`, under the
+keys `github_app_id`, `github_app_installation_id` and
+`github_app_private_key`. It never goes into ansible-vault or git. It reaches
+the cluster in two ways:
+
+- **In a running cluster**, an ExternalSecret in homelab-infra's
+  `apps/argocd-config` keeps the `biwbass-github-app-creds` Secret in sync from
+  OpenBao.
+- **On a fresh cluster**, that ExternalSecret can't exist yet, because Argo CD
+  needs this credential to apply anything from homelab-infra. So
+  `roles/k8s_control_plane/tasks/argocd.yml` reads the secret with `bao` on the
+  machine running Ansible, and applies the same Secret **before** root-app.
+  Applied the other way round, root-app lands, fails to clone, and the cluster
+  sits in a broken GitOps state. Once ESO syncs, the ExternalSecret takes the
+  Secret over.
+
+Before running the control-plane role:
+
+```bash
+export BAO_ADDR=https://openbao.jordanthomas.site:8200
+bao login -method=oidc
+```
+
+On a full rebuild Dex isn't running yet, so OIDC login fails. Generate a root
+token from the recovery key (`bao operator generate-root`), use it for the run,
+then revoke it.
+
+Things that are easy to miss:
+
+- The Secret is a **`repo-creds`** template with
+  `url: https://github.com/biwbass`. Argo CD matches it by URL prefix, so a
+  second private repository needs only the App installed on it.
+- It needs **two** labels: `argocd.argoproj.io/secret-type: repo-creds`, and
+  `app.kubernetes.io/part-of: argocd`. Without the second, Argo CD's settings
+  informer can't see it, and the failure looks like a bad credential rather
+  than a missing label.
 - **root-app.yaml is rendered locally**, not fetched from
   `raw.githubusercontent.com`. That URL only resolves while the repository is
-  public, so fetching it would leave the bootstrap depending on exactly the
-  visibility the deploy key exists to remove.
-
-The Secret carries **two** labels and needs both:
-`argocd.argoproj.io/secret-type: repository` marks it as a repository
-credential, and `app.kubernetes.io/part-of: argocd` is what makes Argo CD's
-settings informer able to see it at all. Without the second, the Secret exists
-as far as `kubectl` is concerned while Argo CD behaves as though there is no
-credential — an authentication failure that looks like a bad key rather than a
-missing label.
-
-The key is **read-only on GitHub's side**, which matters: Argo CD only ever
-reads, and a writable key in the cluster would let anything able to read that
-Secret push to the repository defining the cluster. Losing it is recoverable —
-generate a new pair, replace the deploy key, re-run. Unlike the etcd encryption
-key, nothing is lost with it.
+  public.
+- A `repository` Secret whose `url` matches a repoURL **exactly** takes
+  precedence over a `repo-creds` match. The old deploy-key Secret
+  (`homelab-infra-repo`) has an `ssh` URL, so it doesn't shadow the https
+  repoURLs.
 
 ## MLX Inference Host (pi.dev)
 

@@ -24,11 +24,27 @@ argocd_version: "v3.5.1"
 
 # App-of-apps entry point that hands the rest of the cluster to GitOps —
 # see https://github.com/biwbass/homelab-infra's root-app.yaml.
-# Argo CD clones this over SSH with a read-only deploy key (see
-# inventory/vault/argocd_repo_key.yml), NOT anonymously over https -- that only
-# works while the repository is public.
-homelab_infra_repo_url: "git@github.com:biwbass/homelab-infra"
-argocd_repo_secret_name: homelab-infra-repo
+# Argo CD clones this over https as a dedicated read-only GitHub App, NOT
+# anonymously -- that only works while the repository is public. Must match
+# the repoURL in homelab-infra's root-app.yaml and apps/*/application.yaml.
+homelab_infra_repo_url: "https://github.com/biwbass/homelab-infra"
+
+# The App's credential, as a repo-creds Secret: Argo CD matches it by URL
+# prefix, so every repoURL under the org uses it. In a running cluster an
+# ExternalSecret in homelab-infra (apps/argocd-config) keeps it in sync from
+# OpenBao; this role only seeds it so Argo CD can clone at all on a fresh
+# cluster. The name must match that ExternalSecret's target, which then takes
+# the Secret over.
+argocd_repo_creds_url: "https://github.com/biwbass"
+argocd_repo_creds_secret_name: biwbass-github-app-creds
+
+# Where the App's credential lives in OpenBao: KV v2 mount `secret`, path
+# `argocd/github-app`, keys github_app_id, github_app_installation_id and
+# github_app_private_key. Read with your own `bao` login on the machine
+# running Ansible.
+argocd_openbao_addr: "https://openbao.jordanthomas.site:8200"
+argocd_github_app_openbao_mount: secret
+argocd_github_app_openbao_path: argocd/github-app
 
 # root-app.yaml is rendered from a local template rather than fetched from
 # raw.githubusercontent.com, so the bootstrap does not depend on the

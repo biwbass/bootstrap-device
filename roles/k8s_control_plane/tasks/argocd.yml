@@ -104,7 +104,67 @@
 # Argo CD needs the repository credential BEFORE root-app is applied. Applied
 # the other way round, root-app lands, immediately fails to clone, and the
 # cluster sits in a broken GitOps state until someone notices.
-- name: Install the Argo CD repository credential for homelab-infra
+# The credential is read from OpenBao with your own login, on the machine
+# running Ansible -- the same way playbooks/openbao-backup.yml issues its
+# AppRole. It is never written to this repository.
+#
+# On a full rebuild Dex is not up yet, so `bao login -method=oidc` cannot work:
+# log in with a root token from the recovery key instead
+# (`bao operator generate-root`), and revoke it afterwards.
+- name: Read Argo CD's GitHub App credential from OpenBao
+  ansible.builtin.command:
+    argv:
+      - bao
+      - kv
+      - get
+      - -format=json
+      - "-mount={{ argocd_github_app_openbao_mount }}"
+      - "{{ argocd_github_app_openbao_path }}"
+  environment:
+    BAO_ADDR: "{{ argocd_openbao_addr }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: k8s_control_plane_argocd_github_app_raw
+  changed_when: false
+  # no_log hides bao's own error, so the check below says what to do instead.
+  failed_when: false
+  no_log: true
+
+- name: Check the GitHub App credential was read
+  ansible.builtin.assert:
+    that: k8s_control_plane_argocd_github_app_raw.rc == 0
+    fail_msg: >-
+      Could not read {{ argocd_github_app_openbao_mount }}/{{
+      argocd_github_app_openbao_path }} from {{ argocd_openbao_addr }}. Log in
+      first (bao login -method=oidc), and check the secret exists:
+      bao kv get -mount={{ argocd_github_app_openbao_mount }}
+      {{ argocd_github_app_openbao_path }}
+    quiet: true
+
+- name: Extract the GitHub App credential
+  ansible.builtin.set_fact:
+    k8s_control_plane_argocd_github_app: >-
+      {{ (k8s_control_plane_argocd_github_app_raw.stdout | from_json).data.data }}
+  no_log: true
+
+# Fail before touching the cluster rather than apply a Secret Argo CD would
+# accept and then fail every Application with, far from the cause.
+- name: Check the GitHub App credential is complete
+  ansible.builtin.assert:
+    that:
+      - (k8s_control_plane_argocd_github_app.github_app_id | default('') | string) is match('^[0-9]+$')
+      - (k8s_control_plane_argocd_github_app.github_app_installation_id | default('') | string) is match('^[0-9]+$')
+      - "'PRIVATE KEY-----' in (k8s_control_plane_argocd_github_app.github_app_private_key | default(''))"
+    fail_msg: >-
+      {{ argocd_github_app_openbao_path }} needs github_app_id (the numeric App
+      ID, not the Client ID), github_app_installation_id and
+      github_app_private_key (the whole .pem). See homelab-infra's
+      docs/argocd-github-app.md.
+    quiet: true
+  no_log: true
+
+- name: Install the Argo CD repository credential (GitHub App, repo-creds)
   become: true
   become_method: ansible.builtin.sudo
   ansible.builtin.template:
@@ -125,7 +185,7 @@
   register: k8s_control_plane_repo_secret
   changed_when: k8s_control_plane_repo_secret.stdout is search('created|configured')
 
-# The rendered Secret holds the private key in cleartext; it has served its
+# The rendered Secret holds the App private key in cleartext; it has served its
 # purpose once applied.
 - name: Remove the rendered credential from disk
   become: true
