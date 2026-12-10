@@ -1,0 +1,42 @@
+---
+# A soft taint: pods go to the workers when there is room, and may still run
+# here when there is not. kubeadm sets the hard (NoSchedule) one, which would
+# need exceptions for Longhorn, the gateway, Argo CD and more, or workers big
+# enough to take them. See README "Control-Plane Taint".
+- name: Read the control plane's taints
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} -o json
+  register: k8s_control_plane_node
+  changed_when: false
+  check_mode: false
+
+- name: Note which control-plane taint effects are set
+  ansible.builtin.set_fact:
+    k8s_control_plane_taint_effects: >-
+      {{ (k8s_control_plane_node.stdout | from_json).spec.taints | default([])
+         | selectattr('key', 'equalto', 'node-role.kubernetes.io/control-plane')
+         | map(attribute='effect') | list }}
+
+# Added before the hard one is removed, so the node is never without either.
+- name: Add the soft control-plane taint
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf taint node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }}
+    node-role.kubernetes.io/control-plane:PreferNoSchedule
+  changed_when: true
+  when: "'PreferNoSchedule' not in k8s_control_plane_taint_effects"
+
+- name: Remove kubeadm's hard control-plane taint
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf taint node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }}
+    node-role.kubernetes.io/control-plane:NoSchedule-
+  changed_when: true
+  when: "'NoSchedule' in k8s_control_plane_taint_effects"
