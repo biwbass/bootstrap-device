@@ -44,7 +44,8 @@ longhorn_non_storage_nodes:
 
 # Kubelet resource reservations (see playbooks/kubelet-reservations.yml).
 #
-# All three nodes are ~8 GB / 4 cores, so one set of values applies everywhere.
+# The Pis are ~8 GB / 4 cores and the control-plane VM 12 GB / 4 cores, close
+# enough that one set of values applies to all three (gpu.yml overrides them).
 # Roughly 1 GB is held back from pods per node, plus a 500Mi eviction headroom:
 # about 1.5 GB of 8 GB, which is conservative for a node that has already
 # global-OOM'd once.
