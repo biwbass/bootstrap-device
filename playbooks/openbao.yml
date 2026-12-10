@@ -1,0 +1,281 @@
+# Installs OpenBao on the Mac that hosts the control-plane VM, as a boot-time
+# LaunchDaemon that unseals itself.
+#
+#   ansible-playbook -i inventory/hosts.yml playbooks/openbao.yml -K
+#
+# Not in main.yml. Initialising the server (`bao operator init`) is done by hand
+# afterwards, because it prints the recovery keys and root token. See the README
+# ("OpenBao").
+#
+# WHAT IT SETS UP
+#
+#   - an unprivileged, hidden service user and group
+#   - /opt/openbao: a root-owned copy of the binary, config, Raft data, logs
+#   - a 32-byte seal key, generated once and never overwritten
+#   - the server's LaunchDaemon, and a root one that picks up renewed certificates
+#   - log rotation, and system sleep off
+#
+# WHAT IT NEEDS FIRST (checked below)
+#
+#   - Homebrew (OpenBao itself is installed if missing)
+#   - the certificate and key named by openbao_tls_cert_src and
+#     openbao_tls_key_src in inventory/group_vars/vm_host.yml
+- name: Install OpenBao
+  hosts: vm_host
+  become: true
+  become_method: ansible.builtin.sudo
+
+  tasks:
+    - name: Assert this is an Apple-Silicon Mac with the TLS paths set
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.system == "Darwin"
+          - ansible_facts.architecture == "arm64"
+          - openbao_tls_cert_src | length > 0
+          - openbao_tls_key_src | length > 0
+        fail_msg: >-
+          playbooks/openbao.yml targets the Apple-Silicon Mac in vm_host. Set
+          openbao_tls_cert_src and openbao_tls_key_src in
+          inventory/group_vars/vm_host.yml.
+
+    # Homebrew refuses to run as root.
+    - name: Install OpenBao with Homebrew if it is missing
+      ansible.builtin.command:
+        argv: ["{{ openbao_brew }}", install, openbao]
+        creates: "{{ openbao_brew_bin }}"
+      become: false
+
+    - name: Check the prerequisites
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ openbao_brew_bin }}"
+        - "{{ openbao_tls_cert_src }}"
+        - "{{ openbao_tls_key_src }}"
+      register: openbao_prereqs
+
+    - name: Require them
+      ansible.builtin.assert:
+        that: item.stat.exists
+        fail_msg: >-
+          {{ item.item }} does not exist. The binary comes from Homebrew's
+          openbao; the certificate and key from the router's ACME upload.
+      loop: "{{ openbao_prereqs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # macOS allows two accounts to share an ID, so check before creating.
+    - name: Look for accounts already using the service IDs
+      ansible.builtin.command:
+        argv: [dscl, ., -search, "{{ item.path }}", "{{ item.key }}", "{{ item.id }}"]
+      loop:
+        - { path: /Users, key: UniqueID, id: "{{ openbao_uid }}", name: "{{ openbao_user }}" }
+        - { path: /Groups, key: PrimaryGroupID, id: "{{ openbao_gid }}", name: "{{ openbao_group }}" }
+      loop_control:
+        label: "{{ item.path }} {{ item.id }}"
+      register: openbao_ids
+      changed_when: false
+
+    - name: Require the IDs to be free or already ours
+      ansible.builtin.assert:
+        that: >-
+          item.stdout | regex_findall('(?m)^(\S+)\s+' ~ item.item.key)
+          | difference([item.item.name]) | length == 0
+        fail_msg: >-
+          ID {{ item.item.id }} is taken. Pick a free openbao_uid / openbao_gid
+          in inventory/group_vars/vm_host.yml. {{ item.stdout }}
+      loop: "{{ openbao_ids.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Create the service group
+      ansible.builtin.group:
+        name: "{{ openbao_group }}"
+        gid: "{{ openbao_gid }}"
+
+    - name: Create the service user
+      ansible.builtin.user:
+        name: "{{ openbao_user }}"
+        uid: "{{ openbao_uid }}"
+        group: "{{ openbao_group }}"
+        home: "{{ openbao_home }}"
+        shell: /usr/bin/false
+        create_home: false
+        hidden: true
+        comment: "OpenBao server"
+
+    # Root owns everything OpenBao only reads; it can write just data, logs, run.
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ openbao_home }}{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "", owner: root, group: wheel, mode: "0755" }
+        - { path: /bin, owner: root, group: wheel, mode: "0755" }
+        - { path: /config, owner: root, group: "{{ openbao_group }}", mode: "0750" }
+        - { path: /tls, owner: root, group: "{{ openbao_group }}", mode: "0750" }
+        - { path: /seal, owner: root, group: "{{ openbao_group }}", mode: "0750" }
+        - { path: /data, owner: "{{ openbao_user }}", group: "{{ openbao_group }}", mode: "0700" }
+        - { path: /logs, owner: "{{ openbao_user }}", group: "{{ openbao_group }}", mode: "0700" }
+        - { path: /run, owner: "{{ openbao_user }}", group: "{{ openbao_group }}", mode: "0755" }
+      loop_control:
+        label: "{{ openbao_home }}{{ item.path }}"
+
+    - name: Check for the seal key and existing data
+      ansible.builtin.stat:
+        path: "{{ openbao_home }}{{ item }}"
+      loop:
+        - /seal/seal.key
+        - /data/vault.db
+      register: openbao_state
+
+    # A fresh key cannot read old data, and would look like a working install
+    # until the server failed to unseal.
+    - name: Refuse to replace a missing key when there is already data
+      ansible.builtin.assert:
+        that: >-
+          openbao_state.results[0].stat.exists or
+          not openbao_state.results[1].stat.exists
+        fail_msg: >-
+          {{ openbao_home }}/data holds data but the seal key is gone. Restore
+          {{ openbao_home }}/seal/seal.key from its backup.
+
+    - name: Generate the seal key (kept if it exists)
+      ansible.builtin.command:
+        argv: [/usr/bin/openssl, rand, -out, "{{ openbao_home }}/seal/seal.key", "32"]
+        creates: "{{ openbao_home }}/seal/seal.key"
+
+    - name: Restrict the seal key
+      ansible.builtin.file:
+        path: "{{ openbao_home }}/seal/seal.key"
+        owner: root
+        group: "{{ openbao_group }}"
+        mode: "0440"
+
+    # A copy, so the daemon does not run a file that any admin user can replace.
+    - name: Install the binary
+      ansible.builtin.copy:
+        src: "{{ openbao_brew_bin }}"
+        dest: "{{ openbao_home }}/bin/bao"
+        remote_src: true
+        owner: root
+        group: wheel
+        mode: "0755"
+      register: openbao_binary
+
+    - name: Install the config
+      ansible.builtin.template:
+        src: templates/openbao.hcl.j2
+        dest: "{{ openbao_home }}/config/openbao.hcl"
+        owner: root
+        group: "{{ openbao_group }}"
+        mode: "0640"
+      register: openbao_config
+
+    - name: Install the certificate reload script
+      ansible.builtin.template:
+        src: templates/openbao-cert-reload.sh.j2
+        dest: "{{ openbao_home }}/bin/cert-reload"
+        owner: root
+        group: wheel
+        mode: "0755"
+
+    - name: Copy the current certificate into place
+      ansible.builtin.command:
+        argv: ["{{ openbao_home }}/bin/cert-reload"]
+      register: openbao_cert
+      changed_when: "'updated' in openbao_cert.stdout"
+
+    - name: Install the LaunchDaemons
+      ansible.builtin.template:
+        src: "templates/{{ item.src }}"
+        dest: "/Library/LaunchDaemons/{{ item.label }}.plist"
+        owner: root
+        group: wheel
+        mode: "0644"
+      loop:
+        - { src: openbao.plist.j2, label: "{{ openbao_label }}" }
+        - { src: openbao-cert-reload.plist.j2, label: "{{ openbao_cert_reload_label }}" }
+      loop_control:
+        label: "{{ item.label }}"
+      register: openbao_plists
+
+    - name: Rotate the logs
+      ansible.builtin.copy:
+        dest: /etc/newsyslog.d/openbao.conf
+        content: |
+          # Managed by playbooks/openbao.yml. Signal 1 (HUP) makes OpenBao reopen its logs.
+          # logfilename                  owner:group mode count size(KB) when flags pid_file sig
+          {{ openbao_home }}/logs/audit.log  {{ openbao_user }}:{{ openbao_group }} 600 14 10240 * J {{ openbao_home }}/run/openbao.pid 1
+          {{ openbao_home }}/logs/server.log {{ openbao_user }}:{{ openbao_group }} 600 7  10240 * J {{ openbao_home }}/run/openbao.pid 1
+        owner: root
+        group: wheel
+        mode: "0644"
+
+    # A sleeping Mac means every secret sync fails (and the control plane stops).
+    - name: Read the power settings
+      ansible.builtin.command:
+        argv: [pmset, -g]
+      register: openbao_pmset
+      changed_when: false
+
+    # No \b in these patterns: Jinja reads it as a backspace character.
+    - name: Turn system and disk sleep off
+      ansible.builtin.command:
+        argv: [pmset, -a, sleep, "0", disksleep, "0"]
+      when: >-
+        openbao_pmset.stdout is not search('(?m)^\s*sleep\s+0(\s|$)') or
+        openbao_pmset.stdout is not search('(?m)^\s*disksleep\s+0(\s|$)')
+      changed_when: true
+
+    - name: Check which daemons are loaded
+      ansible.builtin.command:
+        argv: [launchctl, print, "system/{{ item }}"]
+      loop:
+        - "{{ openbao_label }}"
+        - "{{ openbao_cert_reload_label }}"
+      register: openbao_loaded
+      changed_when: false
+      failed_when: false
+
+    # bootout returns before the job is gone, so bootstrap is retried.
+    - name: Load the daemons that are new or whose plist changed
+      ansible.builtin.shell: |
+        launchctl bootout system/{{ item.0.item }} 2>/dev/null || true
+        launchctl enable system/{{ item.0.item }}
+        launchctl bootstrap system /Library/LaunchDaemons/{{ item.0.item }}.plist
+      loop: "{{ openbao_loaded.results | zip(openbao_plists.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      when: item.0.rc != 0 or item.1.changed
+      register: openbao_bootstrap
+      until: openbao_bootstrap.rc == 0
+      retries: 5
+      delay: 3
+      changed_when: true
+
+    # The static seal unseals it again by itself.
+    - name: Restart OpenBao after a new binary or config
+      ansible.builtin.command:
+        argv: [launchctl, kickstart, -k, "system/{{ openbao_label }}"]
+      when:
+        - openbao_loaded.results[0].rc == 0
+        - not openbao_plists.results[0].changed
+        - openbao_binary.changed or openbao_config.changed
+      changed_when: true
+
+    - name: Wait for OpenBao to listen
+      ansible.builtin.wait_for:
+        host: localhost
+        port: "{{ openbao_port }}"
+        timeout: 60
+
+    - name: Say what is left to do by hand
+      ansible.builtin.debug:
+        msg: >-
+          OpenBao is listening on {{ openbao_port }}. Back up
+          {{ openbao_home }}/seal/seal.key off this Mac now. If this is a new
+          install, run `bao operator init` (README, "OpenBao").

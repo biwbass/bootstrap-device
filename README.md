@@ -250,18 +250,43 @@ working when things are broken:
   `crictl` talks to containerd directly.
 - **It is a systemd timer on the host, not a CronJob in the cluster.** A backup
   that needs the cluster healthy in order to run is not a backup.
-- **It verifies before keeping.** `etcdctl snapshot status` parses the file and
+- **It verifies before keeping.** `etcdutl snapshot status` parses the file and
   checks its hash, and the script refuses to keep a snapshot reporting zero
   keys. The difference between having a backup and having a file is whether
   anything ever checked.
 
-Remote shipping **enables itself only once the SSH key actually works**. If the
-key is not yet installed on the far end, the playbook says so loudly and prints
-the public key to install, rather than writing config that would leave a timer
-looking healthy in `systemctl list-timers` while every run silently failed to
-leave the host.
+Remote shipping goes over **NFS, not scp or rsync**. DSM only grants SSH to
+accounts in the `administrators` group, so an SSH-based copy would mean parking
+a key on the control plane that grants NAS admin — on the machine most exposed
+to the cluster, and the same NAS that serves the directory. An NFS export
+restricted to this host's IP needs no account and stores no credential at all.
 
-Snapshots are ~3 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
+rsync was considered and rejected for this specific job: its advantage is delta
+transfer, and every snapshot is a new gzipped file with a fresh timestamped
+name, so there is nothing to diff against. It would still need a password in a
+secrets file, which is the thing NFS avoids.
+
+Shipping **enables itself only once the export demonstrably works** — the
+playbook mounts it and writes a probe file rather than merely checking the port
+answers, because "NFS is running" says nothing about whether this host is
+allowed in or the export is writable, and both fail silently at 06:00
+otherwise. Until it passes, the playbook says so loudly and reports the probe's
+exit code (10 = could not mount, 11/12 = mounted but not writable, usually the
+export's squash setting).
+
+### Setting up the export on the NAS
+
+In DSM: Control Panel → File Services → NFS → **Enable NFS service**. Then on
+the shared folder, Edit → NFS Permissions → Create:
+
+- **Hostname/IP**: the control plane's address only
+- **Privilege**: Read/Write
+- **Squash**: `No mapping`. This is the setting that catches people — the
+  default maps all users to guest, so the snapshot script runs as root and
+  cannot write, which surfaces as probe exit 11 or 12 rather than a mount
+  failure.
+
+Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
 3 kept locally as staging, 28 kept remotely (a week).
 
 Note snapshot size tracks etcd's **file** size, not its live data — a snapshot
@@ -269,6 +294,38 @@ copies free pages too. This cluster once sat at 740 MiB `dbSize` against 15 MiB
 of real data, which would have made every snapshot 50x larger than necessary.
 Check with `etcdctl endpoint status --write-out=json` and compare `dbSize`
 against `dbSizeInUse`; if the gap is large, `etcdctl defrag` reclaims it.
+
+### What ships alongside each snapshot
+
+Three files share a timestamp on every run:
+
+| File | Why |
+| --- | --- |
+| `etcd-<ts>.db.gz` | The snapshot itself |
+| `pki-<ts>.tar.gz` | `/etc/kubernetes/pki` — **required to make the snapshot restorable** |
+| `sealed-secrets-keys-<ts>.yaml` | The Sealed Secrets controller key |
+
+**The PKI is not optional.** An etcd snapshot restores *data*, but every
+ServiceAccount token inside it was signed by `sa.key`, and every kubelet and
+admin certificate by `ca.key` — neither of which is in the snapshot, because
+both live on the filesystem. Restore a snapshot onto a control plane with a
+freshly generated CA and you get a cluster holding all the right data in which
+nothing can authenticate and no node can rejoin. They share a timestamp so the
+matching pair is obvious at 3am.
+
+The Sealed Secrets key is shipped because losing it makes every SealedSecret in
+git permanently undecryptable. It is technically already inside the snapshot —
+it is a Secret in `kube-system` — but recovering it that way means restoring
+etcd first *and* having the at-rest encryption key to hand. The direct copy
+turns a three-step recovery into one step. Its export is best-effort by design:
+it is the only part of the run that needs a working apiserver, and a snapshot
+taken while the API is down is exactly the snapshot worth keeping, so a failure
+there never fails the run.
+
+Both are pruned on the same retention as the snapshots, and both are written
+mode 0600. Treat the export as a secret store: it holds CA private keys, the
+Sealed Secrets key, and etcd snapshots whose ConfigMaps are plaintext. The
+IP-restricted export and `No mapping` squash are doing real work.
 
 ### Restoring
 
@@ -283,12 +340,16 @@ live one. To recover a control plane:
    left in place still runs.
 3. Restore into a fresh directory:
    ```bash
-   etcdctl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
+   etcdutl snapshot restore etcd-<ts>.db --data-dir=/var/lib/etcd-restored
    ```
 4. Move the old data dir aside and put the restored one at `/var/lib/etcd`.
-5. Move the manifests back. The kubelet restarts etcd and the apiserver against
+5. Restore the PKI **before** starting the apiserver, from the `pki-<ts>.tar.gz`
+   matching the snapshot: `tar xzf pki-<ts>.tar.gz -C /etc/kubernetes`. Skipping
+   this is the difference between a cluster that comes back and one that holds
+   the right data while nothing can authenticate.
+6. Move the manifests back. The kubelet restarts etcd and the apiserver against
    the restored data.
-6. If encryption at rest is on, the restored data is still ciphertext — the
+7. If encryption at rest is on, the restored data is still ciphertext — the
    apiserver needs the same key from `inventory/vault/etcd_encryption.yml` to
    read it. Restoring onto a rebuilt control plane means running the encryption
    playbook with that vault file **before** expecting Secrets to be readable.
@@ -507,7 +568,7 @@ plus their transient spikes, could trip the PSU (homelab-infra#97 also has
 checking PSU headroom before that card goes in).
 
 **How it is applied.** `nvidia-smi -pl` is lost on every reboot and driver
-reload, and this VM is meant to power off when idle and boot on demand
+reload, and this VM powers off when idle and boots on demand
 ([ADR 0001](docs/adr/0001-gpu-worker-sleep-wake.md)). So the role installs a
 oneshot unit, `gpu-power-limit.service`, that runs on every boot after the
 `nvidia` module loads and before the kubelet:
@@ -553,9 +614,11 @@ nvidia-smi --query-gpu=index,power.limit,persistence_mode --format=csv
 systemctl status gpu-power-limit.service
 ```
 
-### Sleep and wake on demand (design)
+### Sleep and wake on demand
 
-Not built yet; today the VM is always on. The decision is in
+Live since 2026-12-02. The controller is
+[biwbass/gpu-power](https://github.com/biwbass/gpu-power), deployed from
+homelab-infra `apps/gpu-power`. The decision is in
 [docs/adr/0001-gpu-worker-sleep-wake.md](docs/adr/0001-gpu-worker-sleep-wake.md)
 (issue #61). In short:
 
@@ -574,9 +637,14 @@ Not built yet; today the VM is always on. The decision is in
   scrape targets are dropped, and three kube-state-metrics rules are replaced
   with copies that skip an asleep node. There are no silences.
 
-Until it exists, assume nothing about the node staying up. For maintenance
-on the VM once it does, set the annotation `power.homelab.internal/hold=awake`
-on the Node first.
+Assume nothing about the node staying up. For maintenance on the VM, set the
+annotation `power.homelab.internal/hold=awake` on the Node first.
+
+**The host powers off too.** Decided in
+[docs/adr/0003-gpu-host-power-off-wake-on-lan.md](docs/adr/0003-gpu-host-power-off-wake-on-lan.md).
+Once the VM has been asleep for 30 minutes and no other guest runs, gpu-power
+shuts down the Proxmox host as well, and wakes it with Wake-on-LAN when GPU
+work arrives. It needs step 5 of "Done by hand on Proxmox" below.
 
 ### Graceful node shutdown
 
@@ -657,23 +725,50 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
 
    Expect `/vms/201` with `VM.Audit` and `VM.PowerMgmt`, and no other path.
 
-3. **The CA for the controller to pin.** `/etc/pve/pve-root-ca.pem` is
-   public, not a secret. It goes in a ConfigMap next to the SealedSecret, so
-   the controller verifies TLS instead of skipping it.
+3. **TLS.** The API is served on the Proxmox host's domain with a publicly
+   trusted certificate, so the controller verifies it with the system CA
+   bundle. Nothing is pinned and TLS is never skipped. Call the API by that
+   domain, not by address, or the certificate will not match.
 
-4. **Reachability from the cluster.** The controller runs on a Pi and calls
-   the API on port 8006. From a throwaway pod pinned to a Pi:
+4. **Reachability from the cluster.** The controller runs on a Pi. From a
+   throwaway pod pinned to a Pi:
 
    ```bash
    kubectl run pve-reach --rm -it --restart=Never --image=curlimages/curl \
      --overrides='{"spec":{"nodeSelector":{"kubernetes.io/arch":"arm64"}}}' \
-     -- curl -sS -o /dev/null -w '%{http_code}\n' -k https://<proxmox-host>:8006/api2/json/version
+     -- curl -sS -o /dev/null -w '%{http_code}\n' https://<proxmox-domain>:8006/api2/json/version
    ```
 
-   `401` means the port is open and the API answered (there was no token).
-   A timeout means a firewall or VLAN rule between the cluster network and
-   the Proxmox host is in the way. `-k` is only for this check; the
-   controller pins the CA.
+   No `-k`, so this checks what the controller needs: the domain resolves
+   from a pod, the port is open, and the certificate verifies. `401` means
+   all three work and the API answered (there was no token). A resolve error
+   means the cluster's DNS does not know the domain. A certificate error
+   means the name does not match the certificate. A timeout means a firewall
+   or VLAN rule between the cluster network and the Proxmox host is in the
+   way. If a reverse proxy serves the API on 443, drop `:8006`.
+
+5. **Host power-off (ADR 0003).** gpu-power shuts the whole host down once
+   the VM has been asleep for 30 minutes, so the token needs two more
+   grants. `Sys.PowerMgmt` on the node lets it shut the host down.
+   `VM.Audit` on `/vms` lets it see every guest, so it won't shut the host
+   down under another one. The Proxmox node is `pve`:
+
+   ```bash
+   pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
+   pveum role add K8sGuestAudit --privs "VM.Audit"
+   pveum acl modify /nodes/pve --users gpu-power@pve --roles K8sGpuHost
+   pveum acl modify /nodes/pve --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
+   pveum acl modify /vms --users gpu-power@pve --roles K8sGuestAudit
+   pveum acl modify /vms --tokens 'gpu-power@pve!controller' --roles K8sGuestAudit
+   pveum user permissions 'gpu-power@pve!controller'
+   ```
+
+   Expect `/nodes/pve` with `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and
+   `/vms/201` as before. Then check that Wake-on-LAN works from a full
+   power-off: shut the host down from the UI and send a packet from a Pi
+   (`wakeonlan <host-mac>`). Finally, add `wol-mac` to the SealedSecret
+   (homelab-infra `apps/gpu-power/README.md`). That switches the host stage
+   on.
 
 ## Kubelet Resource Reservations
 
@@ -1344,6 +1439,110 @@ pinned `vm_machine` afterwards.
   MAC pins; if that ever moves, rerun the playbook or set `vm_guest_ip`.
 - **The shutdown is best effort at a system shutdown**: macOS can cut a daemon's
   `ExitTimeOut` short. The 6-hourly etcd snapshot timer is the backstop.
+
+## OpenBao
+
+`playbooks/openbao.yml` runs [OpenBao](https://openbao.org/), the secrets
+server, natively on the Mac that hosts the control-plane VM. It is outside the
+cluster so a cluster rebuild cannot take the secrets with it. This is the first
+phase of [homelab-infra#90](https://github.com/biwbass/homelab-infra/issues/90);
+nothing in the cluster reads from it yet. It is not in `main.yml`.
+
+### Prerequisites
+
+- Homebrew. The playbook installs OpenBao if it is missing.
+- A certificate and key on the Mac that cover `openbao_hostname`:
+  `fullchain.pem` and `key.pem` in `openbao_tls_cert_dir`
+  (`inventory/group_vars/vm_host.yml`).
+- A DNS override pointing `openbao_hostname` at the Mac.
+
+### Install
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/openbao.yml -K
+```
+
+It also turns system and disk sleep off.
+
+### Back up the seal key, then initialise
+
+OpenBao unseals itself with `/opt/openbao/seal/seal.key`, which the playbook
+generates once. **Without that key the data cannot be recovered**, so copy it to
+the NAS or a password manager before storing anything.
+
+Then, once, on the Mac:
+
+```bash
+BAO_ADDR=https://openbao.jordanthomas.site:8200 /opt/openbao/bin/bao operator init
+```
+
+It prints the recovery keys and the initial root token. Put them in a password
+manager; they are not saved anywhere else.
+
+### Check it
+
+```bash
+BAO_ADDR=https://openbao.jordanthomas.site:8200 /opt/openbao/bin/bao status
+```
+
+`Sealed` should be `false`, including after a reboot.
+
+**FileVault limits that last part.** After a power cut or an unplanned reboot
+the Mac waits at the unlock screen and no daemon runs until someone unlocks it,
+as for the [headless VM](#headless-control-plane-vm-qemu).
+
+Logs, including the audit log, are in `/opt/openbao/logs` (needs `sudo`).
+Renewed certificates are picked up automatically. After `brew upgrade openbao`,
+rerun the playbook to install the new binary.
+
+### Backups
+
+`playbooks/openbao-backup.yml` snapshots OpenBao every 6 hours and copies each
+snapshot to the NAS over NFS, keeping 3 on the Mac and 28 (a week) on the NAS.
+
+Before the first run:
+
+- Apply homelab-infra's `openbao/`, which creates the `snapshot` AppRole.
+- In DSM, add an NFS permission for the Mac on the `homelab-backups` shared folder, like
+  the control plane's.
+- `bao login -method=oidc` on the machine running Ansible. The playbook uses it
+  once, to give the Mac a credential that can only read snapshots.
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/openbao-backup.yml -K
+```
+
+Each run takes a snapshot and fails if it does not reach the NAS. Scheduled runs
+log to `/opt/openbao/logs/snapshot.log`.
+
+#### Restoring
+
+A snapshot is only readable with the **seal key** that was in use when it was
+taken. On a rebuilt Mac:
+
+1. Put the saved key back before installing, so the playbook does not make a new
+   one:
+   ```bash
+   sudo mkdir -p /opt/openbao/seal
+   echo '<base64 from the password manager>' | base64 -d | sudo tee /opt/openbao/seal/seal.key >/dev/null
+   ```
+2. Run `playbooks/openbao.yml`, then `bao operator init` on the empty server.
+3. With the new root token it prints:
+   `bao operator raft snapshot restore -force <file>.snap`
+4. Log in as before. The restored data replaces the new keys and token.
+
+##### Rehearsing
+
+`scripts/openbao-restore-test.sh <file>.snap` restores a snapshot into a
+throwaway OpenBao on your own machine and deletes it afterwards. It asks for the
+seal key, then optionally the recovery keys to list the secret names. The real
+server is not touched. It needs `bao` and `jq`, and your sudo password: the
+restored data only starts if it can write its audit log under
+`/opt/openbao/logs`, so the script creates that folder and removes it again.
+Run it somewhere other than the Mac hosting OpenBao.
+
+It checks the snapshot and the keys, not the rebuild steps above, which have not
+been rehearsed.
 
 ## What Gets Configured
 

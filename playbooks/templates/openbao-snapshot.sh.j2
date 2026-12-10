@@ -1,0 +1,59 @@
+#!/bin/bash
+# Managed by playbooks/openbao-backup.yml -- do not edit by hand.
+#
+# Takes an OpenBao snapshot and copies it to the NAS. The snapshot is encrypted:
+# restoring it needs the seal key, which is deliberately not copied with it.
+set -euo pipefail
+umask 077
+
+BAO={{ (openbao_home ~ '/bin/bao') | quote }}
+DIR={{ openbao_backup_dir | quote }}
+MNT="$DIR/nfs"
+export BAO_ADDR="https://{{ openbao_hostname }}:{{ openbao_port }}"
+export HOME=/var/root
+
+log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+# A login that can only read snapshots. @file keeps the values out of `ps`.
+BAO_TOKEN=$("$BAO" write -field=token auth/approle/login \
+  role_id=@"$DIR/auth/role_id" secret_id=@"$DIR/auth/secret_id") ||
+  die "could not log in to OpenBao"
+export BAO_TOKEN
+
+name="openbao-$(date -u +%Y%m%dT%H%M%SZ).snap"
+tmp="$DIR/snapshots/.$name.partial"
+trap 'rm -f "$tmp"' EXIT
+"$BAO" operator raft snapshot save "$tmp" || die "snapshot failed"
+
+# A snapshot is a gzipped tar with its checksums inside. Reading it to the end
+# catches a truncated file.
+contents=$(tar -tzf "$tmp") || die "snapshot is not a readable archive"
+grep -q 'state\.bin' <<<"$contents" || die "snapshot has no state.bin"
+mv "$tmp" "$DIR/snapshots/$name"
+log "saved $name ($(stat -f%z "$DIR/snapshots/$name") bytes)"
+
+# Names sort by time, so everything but the last N goes.
+prune() {
+  local keep=$2
+  set -- "$1"/openbao-*.snap
+  while [ "$#" -gt "$keep" ]; do
+    rm -f "$1"
+    shift
+  done
+}
+prune "$DIR/snapshots" {{ openbao_backup_keep_local }}
+
+mount -t nfs -o {{ openbao_backup_nfs_options | quote }} \
+  {{ (openbao_backup_nfs_host ~ ':' ~ openbao_backup_nfs_export) | quote }} "$MNT" ||
+  die "cannot mount the NAS export; the snapshot is only on this Mac"
+trap 'umount "$MNT" 2>/dev/null || true' EXIT
+
+dest="$MNT/"{{ openbao_backup_nfs_subdir | quote }}
+mkdir -p "$dest" || die "cannot create $dest; check the export's squash setting"
+# Copy then rename, so an interrupted run leaves nothing that looks finished.
+cp "$DIR/snapshots/$name" "$dest/.$name.partial" || die "copy to the NAS failed"
+mv "$dest/.$name.partial" "$dest/$name" || die "rename on the NAS failed"
+cmp -s "$DIR/snapshots/$name" "$dest/$name" || die "the NAS copy does not match"
+prune "$dest" {{ openbao_backup_keep_remote }}
+log "copied $name to the NAS"

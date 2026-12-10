@@ -104,3 +104,54 @@ vm_runner_boot_timeout: 600
 # it stops trying and waits for a person.
 vm_runner_net_timeout: 120
 vm_runner_max_net_failures: 3
+
+# ---------------------------------------------------------------------------
+# OpenBao (playbooks/openbao.yml): the secrets server, run natively on this Mac
+# so it does not share a failure domain with the cluster it serves.
+# ---------------------------------------------------------------------------
+openbao_hostname: openbao.jordanthomas.site
+
+# The PEM certificate chain and private key on the Mac that cover
+# openbao_hostname, as delivered by the router's ACME client. A root daemon
+# watches both and copies them to OpenBao when they change.
+openbao_tls_cert_dir: /opt/certs/incoming/jordanthomas.site
+openbao_tls_cert_src: "{{ openbao_tls_cert_dir }}/fullchain.pem"
+openbao_tls_key_src: "{{ openbao_tls_cert_dir }}/key.pem"
+
+# Unprivileged, hidden, no login shell, with a group of its own: `staff` would
+# let every local account read the seal key. 385 must be free for both (macOS
+# already uses some IDs just under 400 for its com.apple.access_* groups).
+openbao_user: _openbao
+openbao_uid: 385
+openbao_group: _openbao
+openbao_gid: 385
+
+openbao_home: /opt/openbao
+openbao_label: local.homelab.openbao
+openbao_cert_reload_label: local.homelab.openbao-cert-reload
+openbao_port: 8200
+
+# The playbook installs openbao with Homebrew if this is missing, then copies it
+# to a root-owned path, so `brew upgrade` changes nothing until it is rerun.
+openbao_brew: /opt/homebrew/bin/brew
+openbao_brew_bin: /opt/homebrew/opt/openbao/bin/bao
+
+# Names the seal key inside OpenBao. It only changes when the key is rotated.
+openbao_seal_key_id: "20261209-1"
+
+# Snapshots of OpenBao's data (playbooks/openbao-backup.yml), every 6 hours,
+# copied to the NAS over NFS. NFS for the same reason as the etcd snapshots: DSM
+# only gives SSH to administrators. The export must allow this Mac.
+openbao_backup_dir: "{{ openbao_home }}/backup"
+openbao_backup_label: local.homelab.openbao-snapshot
+openbao_backup_hours: [1, 7, 13, 19]
+openbao_backup_keep_local: 3
+openbao_backup_keep_remote: 28
+openbao_backup_nfs_host: nas.biwbass.xyz
+openbao_backup_nfs_export: /volume1/homelab-backups
+openbao_backup_nfs_subdir: openbao
+# resvport: the NAS rejects unprivileged source ports by default. soft: give up
+# on a dead NAS instead of hanging until the next reboot.
+openbao_backup_nfs_options: "resvport,nolocks,soft,timeo=150,retrans=3"
+# The AppRole created by openbao/backup.tf in homelab-infra.
+openbao_backup_role: snapshot
