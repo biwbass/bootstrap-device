@@ -706,6 +706,18 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
    (homelab-infra `apps/gpu-power/README.md`). That switches the host stage
    on.
 
+## Control-Plane Taint
+
+The control plane carries
+`node-role.kubernetes.io/control-plane:PreferNoSchedule`: the scheduler puts
+pods on the workers when it can, and still uses the control plane when it can't.
+`kubeadm init` sets the stricter `NoSchedule`, which `main.yml` replaces. The
+workers are too small to take everything that runs there, and the DaemonSets
+without a toleration (Longhorn, the gateway) would not come back after a
+restart.
+
+A soft taint moves nothing that is already running.
+
 ## Kubelet Resource Reservations
 
 The control plane global-OOM'd and the kernel killed `cilium-operator`:
