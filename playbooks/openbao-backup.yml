@@ -1,0 +1,146 @@
+# Snapshots OpenBao every 6 hours and copies each one to the NAS.
+#
+#   bao login -method=oidc        # on the machine running Ansible, first run only
+#   ansible-playbook -i inventory/hosts.yml playbooks/openbao-backup.yml -K
+#
+# WHAT IT NEEDS FIRST
+#
+#   - playbooks/openbao.yml run, and OpenBao initialised
+#   - the `snapshot` AppRole, from `tofu apply` in homelab-infra's openbao/
+#   - the NAS export allowing this Mac (NFS permissions on the shared folder)
+#
+# On the first run it uses your own `bao` login to create the Mac's credential,
+# which can read snapshots and nothing else. It ends by taking one snapshot, so
+# a run that succeeds means a copy is on the NAS.
+- name: Back up OpenBao to the NAS
+  hosts: vm_host
+  become: true
+  become_method: ansible.builtin.sudo
+
+  vars:
+    openbao_addr: "https://{{ openbao_hostname }}:{{ openbao_port }}"
+
+  tasks:
+    - name: Check that OpenBao is installed
+      ansible.builtin.stat:
+        path: "{{ openbao_home }}/bin/bao"
+      register: openbao_backup_bin
+
+    - name: Require it
+      ansible.builtin.assert:
+        that: openbao_backup_bin.stat.exists
+        fail_msg: Run playbooks/openbao.yml first.
+
+    - name: Create the backup directories
+      ansible.builtin.file:
+        path: "{{ openbao_backup_dir }}{{ item }}"
+        state: directory
+        owner: root
+        group: wheel
+        mode: "0700"
+      loop: ["", /auth, /snapshots]
+
+    # Left alone once it exists: while mounted, it is the NAS's directory.
+    - name: Check for the mount point
+      ansible.builtin.stat:
+        path: "{{ openbao_backup_dir }}/nfs"
+      register: openbao_backup_mountpoint
+
+    - name: Create the mount point
+      ansible.builtin.file:
+        path: "{{ openbao_backup_dir }}/nfs"
+        state: directory
+        mode: "0700"
+      when: not openbao_backup_mountpoint.stat.exists
+
+    - name: Check for the Mac's credential
+      ansible.builtin.stat:
+        path: "{{ openbao_backup_dir }}/auth/secret_id"
+      register: openbao_backup_cred
+
+    - name: Create the credential with your own login
+      when: not openbao_backup_cred.stat.exists
+      block:
+        - name: Read the role ID
+          ansible.builtin.command:
+            argv: [bao, read, -field=role_id, "auth/approle/role/{{ openbao_backup_role }}/role-id"]
+          environment:
+            BAO_ADDR: "{{ openbao_addr }}"
+          delegate_to: localhost
+          become: false
+          register: openbao_backup_role_id
+          changed_when: false
+
+        - name: Issue a secret ID
+          ansible.builtin.command:
+            argv: [bao, write, -f, -field=secret_id, "auth/approle/role/{{ openbao_backup_role }}/secret-id"]
+          environment:
+            BAO_ADDR: "{{ openbao_addr }}"
+          delegate_to: localhost
+          become: false
+          register: openbao_backup_secret_id
+          changed_when: true
+          no_log: true
+
+        # secret_id last: its presence is what marks the pair as complete.
+        - name: Store them on the Mac, readable by root only
+          ansible.builtin.copy:
+            dest: "{{ openbao_backup_dir }}/auth/{{ item.name }}"
+            content: "{{ item.value }}"
+            owner: root
+            group: wheel
+            mode: "0400"
+          loop:
+            - { name: role_id, value: "{{ openbao_backup_role_id.stdout }}" }
+            - { name: secret_id, value: "{{ openbao_backup_secret_id.stdout }}" }
+          loop_control:
+            label: "{{ item.name }}"
+          no_log: true
+
+    - name: Install the snapshot script
+      ansible.builtin.template:
+        src: templates/openbao-snapshot.sh.j2
+        dest: "{{ openbao_home }}/bin/snapshot"
+        owner: root
+        group: wheel
+        mode: "0755"
+
+    - name: Install the schedule
+      ansible.builtin.template:
+        src: templates/openbao-snapshot.plist.j2
+        dest: "/Library/LaunchDaemons/{{ openbao_backup_label }}.plist"
+        owner: root
+        group: wheel
+        mode: "0644"
+      register: openbao_backup_plist
+
+    - name: Check whether the schedule is loaded
+      ansible.builtin.command:
+        argv: [launchctl, print, "system/{{ openbao_backup_label }}"]
+      register: openbao_backup_loaded
+      changed_when: false
+      failed_when: false
+
+    - name: Load the schedule
+      ansible.builtin.shell: |
+        launchctl bootout system/{{ openbao_backup_label }} 2>/dev/null || true
+        launchctl enable system/{{ openbao_backup_label }}
+        launchctl bootstrap system /Library/LaunchDaemons/{{ openbao_backup_label }}.plist
+      when: openbao_backup_loaded.rc != 0 or openbao_backup_plist.changed
+      register: openbao_backup_bootstrap
+      until: openbao_backup_bootstrap.rc == 0
+      retries: 5
+      delay: 3
+      changed_when: true
+
+    # An untested backup is a guess. Not counted as a change: it alters nothing
+    # this playbook manages.
+    - name: Take a snapshot now and copy it to the NAS
+      ansible.builtin.command:
+        argv: ["{{ openbao_home }}/bin/snapshot"]
+      register: openbao_backup_run
+      changed_when: false
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "{{ openbao_backup_run.stdout_lines }}"
