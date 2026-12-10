@@ -185,6 +185,17 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
   nfs_cleanup
   trap - EXIT
   log "shipped ${SRC_SIZE} bytes off-host; ${REMOTE_COUNT} snapshot(s) now on the export"
+{% if backup_heartbeat_url %}
+  # Tell n8n's homelab report that a verified copy reached the NAS (see
+  # backup_heartbeat_url in inventory/group_vars/all.yml). Best effort: n8n
+  # being down must never fail a backup.
+  if curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' \
+      -d '{"job":"etcd"}' {{ backup_heartbeat_url | quote }} >/dev/null; then
+    log "heartbeat sent to n8n"
+  else
+    log "WARNING: heartbeat to n8n failed (the backup itself succeeded)"
+  fi
+{% endif %}
 else
   log "remote shipping DISABLED -- snapshot exists only on this host, which is the machine being protected against"
 fi

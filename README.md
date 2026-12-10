@@ -289,6 +289,17 @@ the shared folder, Edit → NFS Permissions → Create:
 Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
 3 kept locally as staging, 28 kept remotely (a week).
 
+### Heartbeats to n8n
+
+After a snapshot is verified on the NAS, the script POSTs `{"job": "etcd"}` to
+`backup_heartbeat_url` (`inventory/group_vars/all.yml`), and the OpenBao
+snapshot script on the Mac does the same with `{"job": "openbao"}`. n8n's daily
+homelab report (homelab-infra `apps/n8n/workflows`) flags either one it has not
+heard from in 7 hours. Prometheus cannot see these two backups because they run
+outside the cluster. A run with remote shipping disabled sends nothing, so the
+report flags it. The heartbeat is best effort: if n8n is down, the run logs a
+warning and still succeeds. Set `backup_heartbeat_url` to `""` to turn it off.
+
 ### App backup folders on the same export
 
 Cluster apps that back themselves up to the NAS use this export too, each in

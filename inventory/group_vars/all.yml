@@ -138,3 +138,12 @@ vm_ctl_kubeconfig: /etc/kubernetes/admin.conf
 # Marks nodes that `cordon` cordoned, so `uncordon` releases only those and never
 # a node you cordoned by hand for another reason.
 cluster_cordon_annotation: homelab.local/cordoned-by
+
+# Backup heartbeats. After each verified run that reached the NAS, the etcd
+# snapshot script (playbooks/etcd-snapshot-backup.yml, control plane) and the
+# OpenBao snapshot script (playbooks/openbao-backup.yml, the Mac) POST
+# {"job": "<name>"} here. n8n's daily homelab report (homelab-infra
+# apps/n8n/workflows) flags a backup it has not heard from in 7 hours: these
+# two run outside the cluster, so Prometheus cannot see them. Best effort: a
+# failed heartbeat is logged and never fails a backup. Empty turns it off.
+backup_heartbeat_url: "https://n8n.jordanthomas.site/webhook/backup-heartbeat"
