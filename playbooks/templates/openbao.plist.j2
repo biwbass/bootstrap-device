@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by playbooks/openbao.yml — do not edit by hand. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{{ openbao_label }}</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{ openbao_home }}/bin/bao</string>
+        <string>server</string>
+        <string>-config={{ openbao_home }}/config/openbao.hcl</string>
+    </array>
+
+    <!-- A system daemon, so it starts at boot with nobody logged in. -->
+    <key>UserName</key>
+    <string>{{ openbao_user }}</string>
+    <key>GroupName</key>
+    <string>{{ openbao_group }}</string>
+
+    <key>WorkingDirectory</key>
+    <string>{{ openbao_home }}</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>{{ openbao_home }}</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>StandardOutPath</key>
+    <string>{{ openbao_home }}/logs/server.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{ openbao_home }}/logs/server.log</string>
+</dict>
+</plist>

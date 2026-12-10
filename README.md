@@ -1285,6 +1285,61 @@ pinned `vm_machine` afterwards.
 - **The shutdown is best effort at a system shutdown**: macOS can cut a daemon's
   `ExitTimeOut` short. The 6-hourly etcd snapshot timer is the backstop.
 
+## OpenBao
+
+`playbooks/openbao.yml` runs [OpenBao](https://openbao.org/), the secrets
+server, natively on the Mac that hosts the control-plane VM. It is outside the
+cluster so a cluster rebuild cannot take the secrets with it. This is the first
+phase of [homelab-infra#90](https://github.com/biwbass/homelab-infra/issues/90);
+nothing in the cluster reads from it yet. It is not in `main.yml`.
+
+### Prerequisites
+
+- Homebrew. The playbook installs OpenBao if it is missing.
+- A certificate and key on the Mac that cover `openbao_hostname`:
+  `fullchain.pem` and `key.pem` in `openbao_tls_cert_dir`
+  (`inventory/group_vars/vm_host.yml`).
+- A DNS override pointing `openbao_hostname` at the Mac.
+
+### Install
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/openbao.yml -K
+```
+
+It also turns system and disk sleep off.
+
+### Back up the seal key, then initialise
+
+OpenBao unseals itself with `/opt/openbao/seal/seal.key`, which the playbook
+generates once. **Without that key the data cannot be recovered**, so copy it to
+the NAS or a password manager before storing anything.
+
+Then, once, on the Mac:
+
+```bash
+BAO_ADDR=https://openbao.jordanthomas.site:8200 /opt/openbao/bin/bao operator init
+```
+
+It prints the recovery keys and the initial root token. Put them in a password
+manager; they are not saved anywhere else.
+
+### Check it
+
+```bash
+BAO_ADDR=https://openbao.jordanthomas.site:8200 /opt/openbao/bin/bao status
+```
+
+`Sealed` should be `false`, including after a reboot.
+
+**FileVault limits that last part.** After a power cut or an unplanned reboot
+the Mac waits at the unlock screen and no daemon runs until someone unlocks it,
+as for the [headless VM](#headless-control-plane-vm-qemu).
+
+Logs, including the audit log, are in `/opt/openbao/logs` (needs `sudo`).
+Renewed certificates are picked up automatically. After `brew upgrade openbao`,
+rerun the playbook to install the new binary.
+
 ## What Gets Configured
 
 ### System Setup
