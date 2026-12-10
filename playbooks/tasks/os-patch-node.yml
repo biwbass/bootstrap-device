@@ -1,0 +1,301 @@
+---
+# Patches ONE Kubernetes node: apt dist-upgrade, and a reboot if one is
+# needed, inside a drain. Included once per node from playbooks/os-patch.yml,
+# which explains the order and the os_patch_reboot modes.
+#
+# Expects:
+#   os_patch_is_control_plane  bool  take an etcd snapshot first, and wait for
+#                                    the API server after a reboot
+#   os_patch_kubectl_host      str   host holding admin.conf; drain, uncordon
+#                                    and the Ready wait run there
+#
+# Sets os_patch_summary, a one-line result for the summary play.
+
+- name: Identify this node from its kubelet certificate
+  ansible.builtin.include_tasks: node-name-from-cert.yml
+
+# check_mode: false here and on the dry run below: both only read, and in
+# --check the pending list is what the run is for.
+- name: Refresh the apt package lists
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    update_cache: true
+    update_cache_retries: 3
+    update_cache_retry_max_delay: 20
+  changed_when: false
+  check_mode: false
+
+# `apt-get -s` simulates as an ordinary user would and changes nothing. Each
+# package it would install or upgrade is one "Inst <name> ..." line. Held
+# packages are not listed: dist-upgrade keeps them back. The apt module has no
+# way to return this list without upgrading, hence the command.
+- name: List the upgrades pending
+  ansible.builtin.command: apt-get -s -o Debug::NoLocking=1 dist-upgrade # noqa: command-instead-of-module
+  register: _os_patch_sim
+  changed_when: false
+  check_mode: false
+
+- name: Check whether a reboot is already pending
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: _os_patch_reboot_file
+
+- name: Work out what this node needs
+  vars:
+    _mode: "{{ os_patch_reboot | default('auto') }}"
+    _pending: >-
+      {{ _os_patch_sim.stdout_lines | select('match', '^Inst ')
+         | map('split') | map(attribute=1) | list }}
+    # Raspberry Pi OS does not reliably write /var/run/reboot-required, so a
+    # kernel, firmware, bootloader, libc or systemd update counts as well.
+    _boot_pkgs: >-
+      {{ _pending | select('match',
+           '^(linux-(image|modules|firmware)|raspi-firmware|raspberrypi-(kernel|bootloader)|rpi-eeprom|libc6$|systemd$)')
+         | list }}
+  ansible.builtin.set_fact:
+    os_patch_pending: "{{ _pending }}"
+    os_patch_reboot_wanted: >-
+      {{ _mode == 'always' and _pending | length > 0
+         or _mode == 'auto' and (_os_patch_reboot_file.stat.exists or _boot_pkgs | length > 0) }}
+    os_patch_reboot_left: >-
+      {{ _mode == 'never' and (_os_patch_reboot_file.stat.exists or _boot_pkgs | length > 0) }}
+
+- name: Assert os_patch_reboot is a known mode
+  ansible.builtin.assert:
+    that: os_patch_reboot | default('auto') in ['auto', 'always', 'never']
+    fail_msg: "os_patch_reboot must be auto, always or never, not {{ os_patch_reboot }}."
+    quiet: true
+
+- name: Show the plan for this node
+  ansible.builtin.debug:
+    msg:
+      - "node:     {{ kubelet_cert_node_name }}"
+      - "upgrades: {{ os_patch_pending | length }} {{ os_patch_pending if os_patch_pending | length <= 40 else '' }}"
+      - "reboot:   {{ 'yes' if os_patch_reboot_wanted | bool else 'no' }}"
+
+- name: Record a node with nothing to do
+  ansible.builtin.set_fact:
+    os_patch_summary: "up to date{{ ', reboot pending (os_patch_reboot=never)' if os_patch_reboot_left | bool else '' }}"
+  when:
+    - os_patch_pending | length == 0
+    - not (os_patch_reboot_wanted | bool)
+
+- name: "Patch {{ kubelet_cert_node_name }}"
+  when: os_patch_pending | length > 0 or os_patch_reboot_wanted | bool
+  block:
+    - name: Look for the etcd snapshot helper
+      ansible.builtin.stat:
+        path: "{{ etcd_snapshot_script }}"
+      register: _os_patch_snapshot_script
+      when:
+        - os_patch_is_control_plane | bool
+        - etcd_snapshot_script is defined
+
+    - name: Take an etcd snapshot before touching the control plane
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: "{{ etcd_snapshot_script }}"
+      changed_when: true
+      when:
+        - os_patch_is_control_plane | bool
+        - _os_patch_snapshot_script.stat.exists | default(false)
+
+    # gpu-power drains and shuts down an idle GPU node. This annotation tells
+    # it to leave the node alone. An existing hold is kept as it is, and not
+    # removed afterwards.
+    - name: Read the gpu-power hold annotation
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ kubelet_cert_node_name }}
+        -o 'jsonpath={.metadata.annotations.power\.homelab\.internal/hold}'
+      register: _os_patch_hold
+      changed_when: false
+      check_mode: false
+      when: inventory_hostname in groups['gpu'] | default([])
+
+    - name: Hold the GPU node awake while it is patched
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf annotate node {{ kubelet_cert_node_name }}
+        power.homelab.internal/hold=awake
+      register: _os_patch_hold_set
+      changed_when: true
+      when:
+        - inventory_hostname in groups['gpu'] | default([])
+        - _os_patch_hold.stdout | default('') | trim | length == 0
+
+    # Same gate as playbooks/tasks/upgrade-node.yml: with two storage nodes,
+    # draining one while a volume is degraded leaves the drain waiting on
+    # Longhorn's last-healthy-replica PDB. No-op where Longhorn isn't
+    # installed.
+    - name: Check whether Longhorn is installed
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get crd volumes.longhorn.io
+      register: _os_patch_longhorn
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Wait until no Longhorn volume is degraded before draining
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n longhorn-system
+        get volumes.longhorn.io -o custom-columns=R:.status.robustness --no-headers
+      register: _os_patch_lh_vols
+      changed_when: false
+      check_mode: false
+      until: >-
+        _os_patch_lh_vols.stdout_lines | map('trim')
+        | select('eq', 'degraded') | list | length == 0
+      retries: 40
+      delay: 15
+      when: _os_patch_longhorn.rc == 0
+
+    - name: Cordon and drain {{ kubelet_cert_node_name }}
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ kubelet_cert_node_name }}
+        --ignore-daemonsets --delete-emptydir-data --force
+        --timeout={{ os_patch_drain_timeout | default('300s') }}
+        {{ os_patch_drain_extra_args | default('') }}
+      register: _os_patch_drain
+      changed_when: true
+      retries: 3
+      delay: 15
+      until: _os_patch_drain.rc == 0
+
+    # dist-upgrade, not upgrade: a new kernel arrives as a new package that
+    # plain `upgrade` keeps back. Held packages are still left alone.
+    - name: Upgrade every package that is not held
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.apt:
+        upgrade: dist
+        autoremove: true
+        autoclean: true
+      when: os_patch_pending | length > 0
+
+    - name: Check again whether the upgrade asked for a reboot
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: _os_patch_reboot_file_after
+
+    - name: Decide on the reboot
+      ansible.builtin.set_fact:
+        os_patch_reboot_wanted: >-
+          {{ os_patch_reboot_wanted | bool
+             or (os_patch_reboot | default('auto') == 'auto' and _os_patch_reboot_file_after.stat.exists) }}
+        os_patch_reboot_left: >-
+          {{ os_patch_reboot_left | bool
+             or (os_patch_reboot | default('auto') == 'never' and _os_patch_reboot_file_after.stat.exists) }}
+
+    - name: Reboot {{ kubelet_cert_node_name }}
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+        msg: "Rebooting for OS updates (playbooks/os-patch.yml)"
+      when: os_patch_reboot_wanted | bool
+
+    # A quick reboot can come back before the API server marks the node
+    # NotReady, so its old Ready status says nothing yet. Wait for the local
+    # kubelet first.
+    - name: Wait for the kubelet to report healthy
+      ansible.builtin.uri:
+        url: http://127.0.0.1:10248/healthz
+        return_content: true
+      register: _os_patch_kubelet
+      until: _os_patch_kubelet.status == 200
+      retries: 40
+      delay: 5
+      when: os_patch_reboot_wanted | bool
+
+    - name: Wait for the API server after the control-plane reboot
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /readyz
+      register: _os_patch_readyz
+      until: _os_patch_readyz.rc == 0 and (_os_patch_readyz.stdout | trim) == 'ok'
+      retries: 60
+      delay: 5
+      changed_when: false
+      when:
+        - os_patch_is_control_plane | bool
+        - os_patch_reboot_wanted | bool
+
+    - name: Wait for the node to report Ready
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf wait
+        --for=condition=Ready node/{{ kubelet_cert_node_name }} --timeout=180s
+      register: _os_patch_ready
+      changed_when: false
+      retries: 5
+      delay: 15
+      until: _os_patch_ready.rc == 0
+
+    # A new kernel needs the NVIDIA DKMS module rebuilt for it; if that failed,
+    # the node comes back Ready but with no GPU.
+    - name: Check the GPU is still visible after the reboot
+      ansible.builtin.command: nvidia-smi -L
+      register: _os_patch_nvidia
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: _os_patch_nvidia.rc == 0
+      when:
+        - inventory_hostname in groups['gpu'] | default([])
+        - os_patch_reboot_wanted | bool
+
+    - name: Record the result
+      ansible.builtin.set_fact:
+        os_patch_summary: >-
+          {{ os_patch_pending | length }} package(s) upgraded{{
+             ', rebooted' if os_patch_reboot_wanted | bool else '' }}{{
+             ', reboot pending (os_patch_reboot=never)' if os_patch_reboot_left | bool else '' }}
+
+  always:
+    # Never leave a node cordoned, even if the block failed after the drain.
+    # Retried: after a control-plane reboot the API may not be back yet. The
+    # block-level `when` applies here too.
+    - name: Uncordon {{ kubelet_cert_node_name }}
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf uncordon {{ kubelet_cert_node_name }}
+      register: _os_patch_uncordon
+      until: _os_patch_uncordon.rc == 0
+      retries: 12
+      delay: 10
+      changed_when: _os_patch_uncordon.rc == 0
+      when: _os_patch_drain is defined and _os_patch_drain is not skipped
+
+    - name: Release the gpu-power hold this run set
+      delegate_to: "{{ os_patch_kubectl_host }}"
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.command: >
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf annotate node {{ kubelet_cert_node_name }}
+        power.homelab.internal/hold-
+      register: _os_patch_unhold
+      until: _os_patch_unhold.rc == 0
+      retries: 12
+      delay: 10
+      changed_when: _os_patch_unhold.rc == 0
+      when: _os_patch_hold_set is defined and _os_patch_hold_set is not skipped

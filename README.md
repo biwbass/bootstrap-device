@@ -867,6 +867,52 @@ Note the correct name is read from the kubelet's client certificate CN, not
 from the hostname or the inventory — the certificate is the identity it
 actually authenticates as.
 
+## OS Package Updates
+
+Ubuntu's unattended-upgrades installs security updates on its own but never
+reboots, so new kernels and libraries sit installed and not running.
+`playbooks/os-patch.yml` does a full `apt-get dist-upgrade` on every
+Kubernetes node, and reboots where needed. It works one node at a time,
+control plane first, with a drain around each node.
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml --check --diff
+```
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml
+```
+
+On each node it refreshes apt and lists the pending upgrades with a dry run.
+A node with nothing pending and no reboot pending is left alone, without a
+drain, so a second run reports `changed=0`. Otherwise it waits until no
+Longhorn volume is degraded, drains the node, upgrades, reboots if needed,
+waits for the kubelet and the node to be Ready, and uncordons it. The
+uncordon runs even if a step fails.
+
+- **Held packages stay where they are.** kubeadm, kubelet, kubectl and the
+  NVIDIA driver are held, and `dist-upgrade` keeps them back. Kubernetes moves
+  with [Kubernetes Version Upgrades](#kubernetes-version-upgrades), the driver
+  with `gpu_node_nvidia_version`.
+- **Reboots** follow `os_patch_reboot`: `auto` (default) when
+  `/var/run/reboot-required` exists, or when the upgrade replaced a kernel,
+  firmware, bootloader, libc or systemd package (Raspberry Pi OS doesn't
+  reliably write that file); `always`; or `never`, which reports a pending
+  reboot in the summary instead.
+- **The control plane** gets an etcd snapshot first, when the helper from
+  [etcd Snapshots](#etcd-snapshots) is installed. Its reboot takes the API
+  server down for a few minutes. Workloads keep running.
+- **The GPU worker** is skipped if it is asleep, without failing the run;
+  wake it first to patch it. While it is patched, the playbook sets
+  `power.homelab.internal/hold=awake` on the Node so gpu-power can't shut it
+  down mid-run, and removes the annotation afterwards if it set it. After a
+  reboot it checks `nvidia-smi -L`, since a new kernel needs the DKMS module
+  rebuilt.
+- **Not covered:** OS release upgrades, the Proxmox host and the Macs.
+
+Use `--limit <host>` to patch one node. `os_patch_drain_timeout` (default
+`300s`) and `os_patch_drain_extra_args` tune the drain.
+
 ## Kubernetes Version Upgrades
 
 The cluster fell a long way behind — pinned at v1.31 while upstream had moved
@@ -1663,9 +1709,10 @@ been rehearsed.
     ├── etcd-snapshot-backup.yml  # Installs the verified-snapshot systemd timer (safe to run, no API outage)
     ├── control-plane-metrics-endpoints.yml # Exposes kube-cm/scheduler/etcd/kube-proxy metrics off loopback for Prometheus (run on demand, not via main.yml)
     ├── kubernetes-upgrade.yml    # One-minor kubeadm upgrade: apply, drain, kubelet, uncordon, verify (brief API outage; run per minor)
+    ├── os-patch.yml              # Rolling apt dist-upgrade + reboot where needed, one node at a time with a drain (held packages untouched)
     ├── build-autoinstall-iso.yml # Ubuntu autoinstall seed ISO for the control-plane VM
     ├── files/                    # kube-apiserver manifest patcher (encryption); kubeadm-config/kube-proxy metrics patcher
-    ├── tasks/                    # shared task files (node name from kubelet cert; per-node upgrade; metrics endpoints)
+    ├── tasks/                    # shared task files (node name from kubelet cert; per-node upgrade; per-node OS patch; metrics endpoints)
     └── templates/                # user-data / meta-data / EncryptionConfiguration / mlx launchd plist templates
 ```
 

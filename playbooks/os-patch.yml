@@ -1,0 +1,133 @@
+# Rolling OS package update for the Kubernetes nodes: apt dist-upgrade, and a
+# reboot where one is needed, one node at a time.
+#
+# WHY THIS EXISTS
+#
+# Ubuntu's unattended-upgrades applies security updates on its own, but never
+# reboots, and Raspberry Pi OS does even less. New kernels, firmware and
+# libc sat installed but not running until something happened to restart the
+# node. This playbook does the whole update in the same order on every node,
+# with a drain around anything that restarts it.
+#
+# WHAT IT DOES NOT TOUCH
+#
+#   - Held packages. kubeadm, kubelet, kubectl, the NVIDIA driver and the
+#     container toolkit are held by the roles. `apt-get dist-upgrade` leaves
+#     held packages alone, and this playbook never passes
+#     --allow-change-held-packages. Kubernetes moves with
+#     playbooks/kubernetes-upgrade.yml, the driver with gpu_node_nvidia_version.
+#   - OS release upgrades (e.g. Ubuntu 24.04 -> 26.04). Those are done by hand.
+#   - The Proxmox host and the Macs (vm_host, inference). Not Kubernetes nodes.
+#
+# ORDER
+#
+#   reachable   ping every node; one that is down (the GPU worker asleep) is
+#               reported and skipped, and does not fail the run.
+#   control     the control plane first.
+#   workers     then each worker, one at a time.
+#
+# On each node:
+#
+#   1. apt update, and count the upgrades pending (a dry run).
+#   2. Nothing pending and no reboot pending: done, no drain. A second run
+#      therefore reports changed=0.
+#   3. Otherwise: wait until no Longhorn volume is degraded, cordon and drain,
+#      dist-upgrade, autoremove, reboot if needed, wait for Ready, uncordon.
+#      The uncordon is in an `always:`, so a failure never strands a node
+#      cordoned.
+#
+# WHEN IT REBOOTS
+#
+#   os_patch_reboot: auto    (default) when /var/run/reboot-required exists
+#                            (Ubuntu), or when the upgrade replaced a kernel,
+#                            firmware or bootloader package (Raspberry Pi OS
+#                            does not reliably write that file).
+#   os_patch_reboot: always  every node that is patched.
+#   os_patch_reboot: never   no reboots; a pending one is reported at the end.
+#
+# THE CONTROL PLANE
+#
+# There is one. Rebooting it takes the API server down for a few minutes.
+# Workloads keep running; kubectl and Argo CD pause. A pre-reboot etcd snapshot
+# is taken first when the helper from etcd-snapshot-backup.yml is installed.
+#
+# THE GPU WORKER
+#
+# gpu-power drains and shuts the VM down when it is idle. While this playbook
+# patches it, it sets power.homelab.internal/hold=awake on the Node so that
+# cannot happen mid-run, and removes the annotation afterwards (only if it
+# added it). If the VM is asleep it is skipped; wake it first to patch it.
+# After a reboot the playbook checks that nvidia-smi still sees the GPU, as a
+# kernel update needs the DKMS module rebuilt.
+#
+# USAGE
+#
+#   ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml --check --diff
+#   ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml
+#   ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml --limit pi5-ml
+#   ansible-playbook -i inventory/hosts.yml playbooks/os-patch.yml -e os_patch_reboot=never
+
+- name: Find the nodes that are up
+  hosts: control_plane:workers
+  gather_facts: false
+
+  tasks:
+    # With `serial: 1`, a batch whose only host is unreachable aborts the play,
+    # so a sleeping GPU worker would stop the run before the nodes after it.
+    # Sort the nodes here instead, and patch only the ones that answered.
+    - name: Check the node answers over SSH
+      ansible.builtin.ping:
+      register: os_patch_ping
+      ignore_unreachable: true
+
+    - name: Group the reachable nodes
+      ansible.builtin.group_by:
+        key: os_patch_reachable
+      when: not (os_patch_ping.unreachable | default(false))
+
+    - name: Report a node that is down
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} did not answer and is skipped.
+          {{ 'It is probably asleep (gpu-power); wake it to patch it.'
+             if inventory_hostname in groups['gpu'] | default([]) else '' }}
+      when: os_patch_ping.unreachable | default(false)
+
+- name: Patch the control plane
+  hosts: control_plane:&os_patch_reachable
+  gather_facts: false
+
+  tasks:
+    - name: Patch this control-plane node
+      ansible.builtin.include_tasks: tasks/os-patch-node.yml
+      vars:
+        os_patch_is_control_plane: true
+        # Runs kubectl locally: this node holds admin.conf.
+        os_patch_kubectl_host: "{{ inventory_hostname }}"
+
+- name: Patch the workers
+  hosts: workers:&os_patch_reachable
+  gather_facts: false
+  # One at a time. Two Pis down at once would leave Longhorn volumes with no
+  # healthy replica.
+  serial: 1
+
+  tasks:
+    - name: Patch this worker
+      ansible.builtin.include_tasks: tasks/os-patch-node.yml
+      vars:
+        os_patch_is_control_plane: false
+        # Workers have no admin.conf; kubectl runs on the control plane.
+        os_patch_kubectl_host: "{{ groups['control_plane'][0] }}"
+
+- name: Summarise
+  hosts: control_plane:workers
+  gather_facts: false
+
+  tasks:
+    - name: Report each node's result
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'skipped, unreachable'
+             if inventory_hostname not in groups['os_patch_reachable'] | default([])
+             else (os_patch_summary | default('not reached, an earlier node failed')) }}
