@@ -88,7 +88,13 @@ vm_mac: "02:D1:F1:40:83:30"
 vm_disk_serial: 79907F457E1249D48CDD
 vm_machine: virt-10.0
 vm_cpus: 4
-vm_memory_mb: 8192
+# 12 GB of the mini's 32 GB. Up from 8 GB, where the control plane sat at ~77%
+# used with its memory limits overcommitted. The rest stays free for macOS,
+# OpenBao and other services on the mini (Plex, Home Assistant). Raise it only
+# if the mini's Memory Pressure stays green: a host that swaps slows etcd and,
+# with it, the whole cluster. Takes effect at the VM's next start, not on a
+# guest reboot. See "Changing the VM's memory or CPUs" in the README.
+vm_memory_mb: 12288
 
 # Seconds. The guest takes ~90 s to stop on its own because kube-apiserver does
 # not exit on SIGTERM promptly; launchd must allow for that plus the snapshot.

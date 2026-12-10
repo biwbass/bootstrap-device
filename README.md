@@ -808,8 +808,9 @@ eviction thresholds let the kubelet evict a pod *gracefully* before the kernel
 kills one at random. Adding RAM alone does not fix this — it only moves the
 cliff.
 
-Values live in `inventory/group_vars/all.yml`. All three nodes are ~8 GB / 4
-cores, so one set applies everywhere: roughly 1 GB held back plus a 500Mi hard
+Values live in `inventory/group_vars/all.yml`. The Pis are ~8 GB / 4 cores and
+the control-plane VM 12 GB / 4 cores, close enough that one set applies to all
+three: roughly 1 GB held back plus a 500Mi hard
 eviction headroom. Afterwards each node reports allocatable about 1524Mi below
 capacity, and 3600m of CPU instead of 4.
 
@@ -1441,6 +1442,25 @@ runner's VM, and the runner refuses to start while any UTM VM is running.
 **Rolling back** (only worthwhile soon after the cutover, since the UTM disk does not follow the cluster): stop the daemon
 (`sudo launchctl kill TERM system/local.homelab.vm-runner`, wait for it to
 finish), then start the UTM VM, which still holds the pre-cutover disk.
+
+### Changing the VM's memory or CPUs
+
+`vm_memory_mb` and `vm_cpus` in `inventory/group_vars/vm_host.yml` are QEMU
+arguments, so they apply only when QEMU starts. A reboot inside the guest keeps
+the old values. The playbook rewrites the script but does not restart the VM
+(the plist is unchanged), so stop and start it yourself:
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/vm-runner.yml -K -e vm_runner_load=true
+sudo launchctl kill TERM system/local.homelab.vm-runner   # cordon, snapshot, ACPI; ~2 min
+sudo launchctl kickstart system/local.homelab.vm-runner
+sudo grep 'starting QEMU' /opt/vm-runner/controlplane/runner.log | tail -1   # shows the new MB
+```
+
+The API is down for a few minutes while it restarts; running pods are not
+affected. Then check `kubectl get node control-plane.k8s.internal -o
+jsonpath='{.status.allocatable.memory}'`. The kubelet reservations are fixed
+amounts, so allocatable grows by the whole increase.
 
 ### Day to day
 
