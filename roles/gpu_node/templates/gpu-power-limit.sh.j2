@@ -20,7 +20,9 @@ gpus=()
 while read -r i; do
   gpus+=("$i")
 done < <(nvidia-smi --query-gpu=index --format=csv,noheader)
-if [ "${#gpus[@]}" -eq 0 ]; then
+# The array-length test below contains a brace followed by a hash, which
+# Jinja reads as the start of a comment, so it is kept out of templating.
+{% raw %}if [ "${#gpus[@]}" -eq 0 ]; then{% endraw %}
   echo "nvidia-smi lists no GPUs" >&2
   exit 1
 fi
