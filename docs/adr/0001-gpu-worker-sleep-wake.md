@@ -47,7 +47,7 @@ What the live cluster looks like today (read-only checks, 2026-11-21):
 | What puts it to sleep | The same controller. After the node has had no non-DaemonSet pods for an idle period, it cordons, drains, re-checks, then calls the API's `shutdown` (never `stop`). |
 | Proxmox credentials | A privilege-separated API token for a dedicated `pve` user, with `VM.PowerMgmt` and `VM.Audit` on `/vms/201` only, held in a SealedSecret that only `gpu-power` mounts. |
 | Node while the VM is off | Keep the Node. It stays cordoned and labelled `asleep` while off. No delete and re-join. |
-| First request after a wake | The interceptor holds it, with a readiness timeout of about 5 minutes, then returns `504`. Callers set a client timeout above that, or retry on 5xx. |
+| First request after a wake | The interceptor holds it, with a readiness timeout of 340s (1.5x the measured worst case, section 4), then returns `504`. Callers set a client timeout above that, or retry on 5xx. |
 | Alerting | Drop the sleeping node's scrape targets with a node-label relabel, and replace three kube-state-metrics rules with copies that exclude an asleep node. Add alerts for failed sleeps and slow wakes. No silences, and no cluster-wide inhibit. |
 
 The sections below give the reasoning and the trade-offs.
@@ -286,8 +286,9 @@ scraped.
 **Decision:** the KEDA HTTP add-on interceptor (v0.16) sits in front of the
 inference Service and **holds requests** until a pod is ready
 ([Configure Cold-Start Behavior](https://keda.sh/http-add-on/0.16/user-guide/configure-cold-start/)).
-Set a readiness timeout of about 300s on the route
-(`InterceptorRoute.spec.timeouts.readiness`, or `KEDA_HTTP_READINESS_TIMEOUT`).
+Set the readiness timeout on the route to **340s**, about 1.5x the measured
+worst case below (`InterceptorRoute.spec.timeouts.readiness`, or
+`KEDA_HTTP_READINESS_TIMEOUT`).
 When it expires, the caller gets **`504 Gateway Timeout`**
 ([Configure Timeouts](https://keda.sh/http-add-on/0.16/user-guide/configure-timeouts/)).
 The interceptor returns `503` when more requests are waiting than
@@ -301,27 +302,62 @@ Scale-down after idle is the KEDA ScaledObject's `cooldownPeriod`, not a
 route field
 ([Scaling](https://keda.sh/http-add-on/0.16/concepts/scaling/)).
 
-### Expected cold start (to be measured)
+### Measured cold start
 
-| Stage | Estimate | Notes |
+Measured on 2026-12-11 (#66) over five wakes from **host-off**, the worst
+case since ADR 0003. Setup: Qwen4-35B-A3B on both GPUs with llama.cpp, a wake
+triggered by a request through the KEDA interceptor, and gpu-power doing the
+wake. Times count from the request that started the wake.
+
+| Stage | Measured | Source |
 |---|---|---|
-| VM start, OVMF, boot | 20–40s | 4s userspace measured today; passthrough and OVMF add time |
-| kubelet `Ready`, Cilium agent `Ready` | 15–30s | |
-| `nvidia.com/gpu` allocatable | seconds | PR #64 installs the driver on the host (DKMS, pinned), so a wake does not wait for the GPU Operator's driver container to rebuild or reload it |
-| Image start | seconds | Images stay in containerd's store on the VM's disk across shutdowns |
-| Model into VRAM | 10s–2 min | Weights are read from `/var/lib/models` (PR #64's second disk). llama.cpp and a GGUF file are fast; vLLM's startup is slower |
+| gpu-power sends Wake-on-LAN | +4s | gpu-power log |
+| Proxmox host answers its API (POST, boot) | +43 to 44s: 39 to 40s after WoL, x5 | gpu-power log |
+| VM autostarts and boots; kubelet `Ready` | about +130s | kube-state-metrics, x4 |
+| Cilium agent `Ready` and `nvidia.com/gpu` allocatable (2) | about +190s, together, about 60s after kubelet | kube-state-metrics, x4 |
+| gpu-power uncordons the Node | +192 to 197s, x5 | gpu-power log ("ready and uncordoned after 3m12s" to "3m17s") |
+| Inference pod `Ready` (image cached, model 12.5s from a cold page cache) | +208s | pod conditions |
+| **First byte at the client** | **212s** direct through the interceptor, **223s** through the LLM router from pi | client timings |
 
-The estimated total is **1.5 to 4 minutes**, which is why the timeout is
-300s and not KEDA's examples' 30s.
+The kube-state-metrics rows have 30s resolution and run about that much late
+in absolute terms. The gaps between them were the same on every wake. A wake
+from **VM-asleep** with the host still on skips the first two rows, and took
+about 2.5 minutes. The estimate here was 1.5 to 4 minutes, and the host stage
+added by ADR 0003 accounts for the difference.
+
+**One outlier:** the first boot after the GPU host's board and second GPU were
+replaced took **14 minutes**. gpu-power logged `WakeSlow` while waiting for
+`nvidia.com/gpu`, because the GPU Operator validated the new hardware from
+scratch. A request in that window gets a 504 after the readiness timeout. It
+only happens after a hardware change, so it doesn't set the timeout.
+
+**Timeouts set from these numbers** (homelab-infra):
+
+| Timeout | Value | Why |
+|---|---|---|
+| Interceptor `timeouts.readiness` | **340s**, was 300s | 1.5x the 223s worst case |
+| Interceptor `timeouts.responseHeader` | 600s, unchanged | a long non-streamed prompt is read before any header |
+| LLM router `requestTimeout` | 960s, was 930s | outlasts readiness plus responseHeader, so the interceptor's 504 wins |
+| NGINX on `llm.jordanthomas.site` | 1000s between reads, was 960s | outlasts the router |
+| Clients (pi `httpIdleTimeoutMs`, n8n) | 1000s or more | outlasts NGINX |
+| KEDA `cooldownPeriod` | 900s, unchanged | a re-wake from scale-to-zero with the VM up takes about 6s, so it isn't worth holding the GPUs longer |
+
+**Planned shutdown,** measured over four sleeps: drain plus Proxmox
+`shutdown` until `stopped` took **24 to 26s**, and a host shutdown went quiet
+in **38 to 40s**. gpu-power's `SHUTDOWN_TIMEOUT` **stays 180s**. That's far
+above 26s, but it must also cover the kubelet's 60s graceful-shutdown period
+for any pod still terminating, and on expiry the VM is simply left running
+(`GPUWorkerSleepFailed`), so a long value costs nothing.
 
 ### What callers do
 
 - **The `llm-reviewer`** (homelab-infra #71) and other API clients set a
-  request timeout above 300s, or retry on `504` and `503`. Many
+  request timeout above 1000s (see the table above), or retry on `504` and
+  `503`. Many
   OpenAI-compatible SDKs already retry 5xx; check the reviewer's client.
 - **Long generations** that are not streamed can hit the interceptor's
-  300s response-header timeout. Stream, or raise `timeouts.responseHeader`
-  on the route.
+  response-header timeout (600s on the route). Stream, or raise
+  `timeouts.responseHeader`.
 - **The `llm-reviewer`'s `default-deny` policy** needs an egress rule to the
   interceptor.
 - **Option, not the default:** `coldStart.fallback.service` could send
@@ -447,4 +483,4 @@ They are still fine for a person doing manual maintenance.
    multi-arch image, Deployment, RBAC, and the SealedSecret.
 4. biwbass/homelab-infra#96: the alerting changes in section 5.
 5. #66: measure the cold start end to end, and set the readiness timeout and
-   `cooldownPeriod` from the numbers.
+   `cooldownPeriod` from the numbers. Done 2026-12-11, section 4.
