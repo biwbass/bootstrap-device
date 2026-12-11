@@ -1635,13 +1635,40 @@ Before the first run:
   the control plane's.
 - `bao login -method=oidc` on the machine running Ansible. The playbook uses it
   once, to give the Mac a credential that can only read snapshots.
+- The Xcode Command Line Tools (`xcode-select --install`), to build the
+  snapshot runner below.
 
 ```bash
 ansible-playbook -i inventory/hosts.yml playbooks/openbao-backup.yml -K
 ```
 
-Each run takes a snapshot and fails if it does not reach the NAS. Scheduled runs
-log to `/opt/openbao/logs/snapshot.log`.
+Each run takes a snapshot **through launchd**, exactly as the schedule does,
+and fails if it does not reach the NAS. Scheduled runs log to
+`/opt/openbao/logs/snapshot.log`.
+
+#### Full Disk Access for the snapshot runner
+
+macOS's privacy controls block a background job from writing to a network
+volume unless the job has Full Disk Access. Until 2026-12-11 every scheduled
+copy failed this way with `cp: … Operation not permitted`. The playbook's own
+test had passed only because it ran the script over ssh, which already had
+access.
+
+launchd therefore starts `/opt/openbao/bin/snapshot-runner`, a small program
+the playbook compiles on the Mac, which runs the snapshot script as a child
+and waits for it. Only the runner gets the grant. Granting `/bin/bash` instead
+would cover every shell script on the Mac.
+
+**After the first run, and after any run that rebuilds the runner** (the
+playbook says so), grant it once:
+
+1. System Settings → Privacy & Security → Full Disk Access → **+**.
+2. Press ⌘⇧G, enter `/opt/openbao/bin/snapshot-runner`, and add it. Make sure
+   it is switched on.
+3. Re-run the playbook. Its launchd test must now pass.
+
+The grant is tied to that exact build, which is why the runner is only rebuilt
+when its source (`playbooks/templates/openbao-snapshot-runner.c.j2`) changes.
 
 #### Restoring
 
