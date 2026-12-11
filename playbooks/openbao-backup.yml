@@ -105,6 +105,63 @@
         group: wheel
         mode: "0755"
 
+    # The runner launchd starts in place of the script, so that macOS's Full
+    # Disk Access can be granted to it alone (see the comment in the template).
+    # Rebuilt only when its source changes: a rebuilt binary loses the grant.
+    - name: Check for a C compiler (the Xcode Command Line Tools)
+      ansible.builtin.command:
+        argv: [xcrun, --find, cc]
+      register: openbao_backup_cc
+      changed_when: false
+      failed_when: false
+
+    - name: Require it
+      ansible.builtin.assert:
+        that: openbao_backup_cc.rc == 0
+        fail_msg: "Install the Xcode Command Line Tools first: xcode-select --install"
+
+    - name: Install the runner's source
+      ansible.builtin.template:
+        src: templates/openbao-snapshot-runner.c.j2
+        dest: "{{ openbao_home }}/bin/snapshot-runner.c"
+        owner: root
+        group: wheel
+        mode: "0644"
+      register: openbao_backup_runner_src
+
+    - name: Check for the built runner
+      ansible.builtin.stat:
+        path: "{{ openbao_home }}/bin/snapshot-runner"
+      register: openbao_backup_runner_bin
+
+    - name: Build and sign the runner
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cc -O2 -Wall -Werror -o {{ (openbao_home ~ '/bin/snapshot-runner') | quote }} \
+          {{ (openbao_home ~ '/bin/snapshot-runner.c') | quote }}
+        codesign --force --sign - --identifier {{ openbao_backup_label | quote }} \
+          {{ (openbao_home ~ '/bin/snapshot-runner') | quote }}
+        chown root:wheel {{ (openbao_home ~ '/bin/snapshot-runner') | quote }}
+        chmod 0755 {{ (openbao_home ~ '/bin/snapshot-runner') | quote }}
+      args:
+        executable: /bin/bash
+      when: openbao_backup_runner_src.changed or not openbao_backup_runner_bin.stat.exists
+      changed_when: true
+      register: openbao_backup_runner_built
+
+    - name: Say the runner needs Full Disk Access again
+      ansible.builtin.debug:
+        msg: >-
+          The snapshot runner was (re)built, so macOS has no Full Disk Access
+          grant for it yet. Until you add one, the NAS copy fails. System
+          Settings -> Privacy & Security -> Full Disk Access -> + -> press
+          Cmd+Shift+G and enter {{ openbao_home }}/bin/snapshot-runner. Then
+          re-run this playbook.
+      # A task, not a handler: handlers run at the end, after the launchd test
+      # below has already failed on the missing grant. The build reports a
+      # change whenever it runs, so "not skipped" means "just rebuilt".
+      when: openbao_backup_runner_built is not skipped
+
     - name: Install the schedule
       ansible.builtin.template:
         src: templates/openbao-snapshot.plist.j2
@@ -133,14 +190,51 @@
       delay: 3
       changed_when: true
 
-    # An untested backup is a guess. Not counted as a change: it alters nothing
-    # this playbook manages.
-    - name: Take a snapshot now and copy it to the NAS
+    # An untested backup is a guess, and it has to be tested the way the
+    # schedule runs it: through launchd. Running the script directly over this
+    # ssh session once passed while every scheduled run failed, because the
+    # session had network-volume access that launchd's job did not. Not counted
+    # as a change: it alters nothing this playbook manages.
+    - name: Note where the snapshot log ends
+      ansible.builtin.stat:
+        path: "{{ openbao_home }}/logs/snapshot.log"
+      register: openbao_backup_log_before
+
+    - name: Take a snapshot now, through launchd as the schedule does
       ansible.builtin.command:
-        argv: ["{{ openbao_home }}/bin/snapshot"]
+        argv: [launchctl, kickstart, -k, "system/{{ openbao_backup_label }}"]
+      changed_when: false
+
+    - name: Wait for that run to finish
+      ansible.builtin.shell: |
+        set -o pipefail
+        tail -c +{{ (openbao_backup_log_before.stat.size | default(0)) + 1 }} \
+          {{ (openbao_home ~ '/logs/snapshot.log') | quote }} 2>/dev/null || true
+      args:
+        executable: /bin/bash
       register: openbao_backup_run
+      until: >-
+        'to the NAS' in openbao_backup_run.stdout
+        or 'ERROR' in openbao_backup_run.stdout
+      retries: 24
+      delay: 5
       changed_when: false
 
     - name: Show the result
       ansible.builtin.debug:
         msg: "{{ openbao_backup_run.stdout_lines }}"
+
+    - name: Require that the copy reached the NAS
+      ansible.builtin.assert:
+        that:
+          - "'copied' in openbao_backup_run.stdout"
+          - "'ERROR' not in openbao_backup_run.stdout"
+        fail_msg: >-
+          The scheduled snapshot did not reach the NAS (log above).
+          {% if 'Operation not permitted' in openbao_backup_run.stdout %}
+          "Operation not permitted" means macOS blocked the copy: give the
+          runner Full Disk Access in System Settings -> Privacy & Security ->
+          Full Disk Access -> + -> press Cmd+Shift+G and enter
+          {{ openbao_home }}/bin/snapshot-runner, then re-run this playbook.
+          {% endif %}
+        quiet: true

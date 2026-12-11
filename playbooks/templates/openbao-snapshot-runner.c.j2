@@ -1,0 +1,38 @@
+// Managed by playbooks/openbao-backup.yml -- do not edit by hand.
+//
+// What launchd runs for the OpenBao snapshot schedule, instead of the snapshot
+// script itself. It runs the script as a child and waits for it.
+//
+// Why it exists: macOS's privacy controls (TCC) refuse a background job's
+// writes to a network volume unless the job has Full Disk Access, and they
+// charge every child process to the program launchd started. For a shell
+// script that program is /bin/bash, and granting /bin/bash Full Disk Access
+// would grant it to every shell script on the Mac. This small binary is what
+// gets the grant instead, and only the snapshot script runs under it. Without
+// it the NAS copy fails with "cp: ... Operation not permitted".
+//
+// It spawns rather than execs: after an exec the process would be /bin/bash
+// and lose the grant.
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
+int main(void) {
+    char *argv[] = {"/bin/bash", "{{ openbao_home }}/bin/snapshot", NULL};
+    pid_t pid;
+    int rc = posix_spawn(&pid, "/bin/bash", NULL, NULL, argv, environ);
+    if (rc != 0) {
+        fprintf(stderr, "snapshot-runner: could not start the snapshot script (%d)\n", rc);
+        return 127;
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        perror("snapshot-runner: waitpid");
+        return 127;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + WTERMSIG(status);
+}

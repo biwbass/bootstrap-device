@@ -8,7 +8,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>{{ openbao_home }}/bin/snapshot</string>
+        <!-- The runner, not the script: see openbao-snapshot-runner.c.j2. -->
+        <string>{{ openbao_home }}/bin/snapshot-runner</string>
     </array>
 
     <key>StartCalendarInterval</key>
