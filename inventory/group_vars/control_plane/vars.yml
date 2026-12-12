@@ -141,4 +141,10 @@ nas_backup_app_dirs:
     owner: 70
     group: 70
     mode: "0700"
+  # homelab-infra apps/authentik/manifests/backup.yaml: nightly pg_dump of
+  # Authentik's users and groups, as the same image's user.
+  - name: authentik
+    owner: 70
+    group: 70
+    mode: "0700"
 nas_backup_setup_mountpoint: /mnt/nas-backup-setup
