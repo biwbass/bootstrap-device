@@ -75,3 +75,9 @@
 
 - name: Include Machine Learning.
   ansible.builtin.import_playbook: playbooks/machine-learning.yml
+
+# Separate NVMe drive for CI scratch space on hosts that set ci_disk_device
+# (README, "CI Disk"). A no-op elsewhere, and on a host whose drive is not
+# fitted yet.
+- name: Include CI Disk.
+  ansible.builtin.import_playbook: playbooks/ci-disk.yml
