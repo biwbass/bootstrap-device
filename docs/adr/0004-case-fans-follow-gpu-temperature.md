@@ -358,11 +358,13 @@ share the BIOS's idle duty of 89, and 5–7 sit at 255):
 `CPU_OPT` shows only through `asusec`, which reads but can't set speeds. The
 board drives it from the CPU_FAN signal, so a fan on it follows the CPU.
 
-**The splitter on CHA_FAN2 needs a check by eye.** The example config
-doesn't say what fan2go's first-run analysis does for a fan whose tach reads
-0. On the first start, look at those fans: they should keep spinning, and
-speed up under GPU load. If fan2go stops them or won't start them, there are
-two fixes:
+**The splitter on CHA_FAN2 passes PWM but no tach.** The fans on it need
+a large splitter to run. Checked by eye on 2026-12-13: they don't report a
+speed, but their speed does follow the temperature, so the header's PWM
+signal reaches them. The example config doesn't say what fan2go's first-run
+analysis does for a fan whose tach reads 0, so look at them on the first
+start too: they should keep spinning, and speed up under GPU load. If fan2go
+stops them or won't start them, there are two fixes:
 - Plug the fan with a tach into the splitter's tach branch. That is usually
   the branch with all four wires.
 - Or raise `minPwm`.
