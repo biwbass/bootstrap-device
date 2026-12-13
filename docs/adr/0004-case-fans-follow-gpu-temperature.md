@@ -145,12 +145,46 @@ Then `sensors` should list an
 ### 3. Install fan2go
 
 From the [latest release](https://github.com/markusressel/fan2go/releases)
-(0.16.0 at the time of writing), download the amd64 `.deb` and its
-checksum, check the checksum, then install it:
+(0.16.0 at the time of writing), download `fan2go-linux-amd64`. It is a
+plain binary, not a package, so `apt` won't take it. If the release lists a
+checksum for it, compare it with `sha256sum fan2go-linux-amd64`. Then
+install it and make its directories:
 
 ```bash
-apt install ./fan2go_*_amd64.deb
+install -m 0755 fan2go-linux-amd64 /usr/local/bin/fan2go
 ```
+
+```bash
+install -d -m 0755 /etc/fan2go /var/lib/fan2go
+```
+
+```bash
+fan2go --version
+```
+
+With no package, there's no systemd unit either. Write
+`/etc/systemd/system/fan2go.service` (this follows the one in fan2go's
+README, with the binary's path changed):
+
+```ini
+[Unit]
+Description=fan2go: case fans follow the CPU and VM 201's GPUs (ADR 0004)
+After=lm-sensors.service
+
+[Service]
+ExecStart=/usr/local/bin/fan2go -c /etc/fan2go/fan2go.yaml --no-style
+Restart=always
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload
+```
+
+Don't enable it yet: that is step 7, once the config exists.
 
 The README calls for lm-sensors too:
 
