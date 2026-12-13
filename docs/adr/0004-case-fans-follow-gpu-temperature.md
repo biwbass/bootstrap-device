@@ -265,8 +265,8 @@ temperature times 1000. It should match `nvidia-smi` in the VM.
 
 ### 6. fan2go's config
 
-`/etc/fan2go/fan2go.yaml`. Fill in the `platform` and channel numbers from
-step 4. Repeat the fan entry for each chassis fan.
+`/etc/fan2go/fan2go.yaml`. The channels are this board's, from step 4.
+The header table below the config says which is which.
 
 ```yaml
 # Case fans follow the hotter of the CPU and VM 201's GPUs.
@@ -315,15 +315,57 @@ curves:
         - gpu_curve
 
 fans:
-  - id: chassis1
+  # CHA_FAN1. Its tach works, so fan2go measures it on the first run.
+  - id: cha_fan1
     hwmon:
       platform: nct6798
-      rpmChannel: 1        # from fan2go detect
+      rpmChannel: 2
+      pwmChannel: 2
     neverStop: true
     curve: case_curve
     onSensorFailure: max
-  # - id: chassis2 ... the same, with its own rpmChannel
+
+  # CHA_FAN2, a splitter with no tach (it reads 0 RPM while the fans spin),
+  # so fan2go can't measure where these fans stall. 89 is the BIOS's idle
+  # duty for the chassis headers, which they're known to run at.
+  - id: cha_fan2
+    hwmon:
+      platform: nct6798
+      rpmChannel: 3
+      pwmChannel: 3
+    neverStop: true
+    minPwm: 89
+    startPwm: 110
+    curve: case_curve
+    onSensorFailure: max
+    sanityCheck:
+      fanStalled:
+        enabled: false
 ```
+
+**The board's headers, as `fan2go detect` numbers them** (seen
+2026-12-13: only channels 1 and 2 report RPM, the chassis channels 2–4
+share the BIOS's idle duty of 89, and 5–7 sit at 255):
+
+| Channel | Header | Here |
+|---|---|---|
+| 1 | CPU_FAN | the CPU cooler, left on the BIOS curve |
+| 2 | CHA_FAN1 | case fan, with RPM |
+| 3 | CHA_FAN2 | case fans on a splitter, no RPM |
+| 4 | CHA_FAN3 | empty |
+| 5–7 | H_AMP, W_PUMP+, AIO_PUMP | empty |
+
+`CPU_OPT` shows only through `asusec`, which reads but can't set speeds. The
+board drives it from the CPU_FAN signal, so a fan on it follows the CPU.
+
+**The splitter on CHA_FAN2 needs a check by eye.** The example config
+doesn't say what fan2go's first-run analysis does for a fan whose tach reads
+0. On the first start, look at those fans: they should keep spinning, and
+speed up under GPU load. If fan2go stops them or won't start them, there are
+two fixes:
+- Plug the fan with a tach into the splitter's tach branch. That is usually
+  the branch with all four wires.
+- Or raise `minPwm`.
 
 Then validate it:
 
