@@ -44,7 +44,7 @@ What is already true:
 | VM booting (no reading in its first 5 minutes) | Report 45 °C: the driver isn't loaded yet and the GPU is idle. |
 | VM running, no reading after that | Report 75 °C: the fans speed up, since something is wrong and the GPU may be busy. |
 | `qm` itself fails or hangs | Report 75 °C. |
-| The poller stops (cache older than 30s) | Report 75 °C. The `cmd` sensor never fails, because in 0.16.0 one failed read makes fan2go give that fan back to the BIOS until fan2go restarts. |
+| The poller stops (cache older than 30s) | Report 75 °C. The `cmd` sensor is built not to fail (see "fan2go running `qm` directly" below). |
 | fan2go stops | It restores each fan's previous mode, the BIOS curve (`controlMode.onExit: restore`, the default). |
 
 ## Options considered
@@ -73,12 +73,15 @@ would need a fake hwmon device. fan2go takes a command as a sensor, and has
 `maximum` curves built in. Rejected.
 
 **fan2go running `qm` directly as its `cmd` sensor.** That was the first
-design. fan2go 0.16.0 gives a `cmd` sensor a fixed 2s timeout, and when a
-read fails the fan's controller restores the BIOS mode and stops. Two `qm`
-calls can take most of that 2s, and a slow guest agent would then silently
-end GPU-driven control until fan2go restarts. (The `onSensorFailure` and
-`cmd.timeout` settings that would handle this exist only on fan2go's master
-branch, not in 0.16.0.) Rejected in favour of a cache.
+design. fan2go 0.16.0 gives a `cmd` sensor a fixed 2s timeout, and two
+`qm` calls can take most of that. A read that runs over is killed. On
+2026-12-13 that logged `Error updating sensor: sensor vm_gpu: signal:
+killed`, and fan2go kept the last value and went on controlling the fans.
+But its source shows that an error while evaluating a curve makes the fan's
+controller restore the BIOS mode and stop until fan2go restarts. A sensor
+that is slow most of the time is too close to that. (The `onSensorFailure`
+and `cmd.timeout` settings that would handle this exist only on fan2go's
+master branch, not in 0.16.0.) Rejected in favour of a cache.
 
 ## How it works
 
@@ -95,7 +98,9 @@ Three pieces, all on the host:
 - **`/usr/local/sbin/vm-gpu-temp-cached`** is fan2go's `cmd` sensor. It
   prints the cached value if the file is under 30s old and holds a number,
   and 75000 otherwise. It reads one small file, so it finishes far inside
-  fan2go's 2s, and it never fails.
+  fan2go's 2s, and it never exits non-zero. It forks only `stat`, so a
+  host stalled for a moment (a VM start pinning 48 GB for vfio, say) is less
+  likely to push it past 2s.
 
 `qm guest exec` runs `nvidia-smi` as root inside the VM and prints JSON with
 the output in `out-data`. The script reads only numbers from it and clamps
@@ -323,13 +328,13 @@ WantedBy=multi-user.target
 ```bash
 #!/bin/bash
 # fan2go's cmd sensor: the cached GPU temperature, or 75 °C if the cache is
-# missing, stale or garbled. It must never fail: in fan2go 0.16.0 one failed
-# read hands the fan back to the BIOS until fan2go restarts.
+# missing, stale or garbled. fan2go 0.16.0 kills it after 2s, so it uses
+# bash builtins and forks only stat. Design: bootstrap-device ADR 0004.
 f=/run/vm-gpu-temp
-now=$(date +%s)
 mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=0
-v=$(head -c 16 "$f" 2>/dev/null)
-if (( now - mtime <= 30 )) && [[ "$v" =~ ^[0-9]+$ ]]; then
+v=
+{ read -r v < "$f"; } 2>/dev/null
+if (( EPOCHSECONDS - mtime <= 30 )) && [[ "$v" =~ ^[0-9]{1,6}$ ]]; then
   echo "$v"
 else
   echo 75000
@@ -518,6 +523,6 @@ systemctl start vm-gpu-temp-poller
   shutdown (ADR 0001). If it hangs while the VM runs, the fans run fast,
   which is noisy but safe.
 - **The cache keeps fan2go's sensor from ever failing.** fan2go 0.16.0
-  gives up on a fan after one failed sensor read. If a later fan2go release
+  can give up on a fan after a failed read. If a later fan2go release
   is installed, `onSensorFailure: max` and `cmd.timeout` would let the
   poller go, but the cache costs little and works on any version.
