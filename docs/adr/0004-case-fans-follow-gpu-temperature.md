@@ -1,11 +1,12 @@
 # ADR 0004: Case fans on the GPU host follow the GPU temperature in VM 201
 
-- **Status:** Proposed
+- **Status:** Accepted; live on the Proxmox host since 2026-12-13
 - **Date:** 2026-12-13
 - **Builds on:** [ADR 0001](0001-gpu-worker-sleep-wake.md) (VM sleep and
   wake) and [ADR 0003](0003-gpu-host-power-off-wake-on-lan.md) (host
   power-off)
-- **Waits on:** the replacement motherboard (biwbass/homelab-infra#126)
+- **Hardware:** the replacement motherboard from biwbass/homelab-infra#126,
+  with both 3080 Ti cards passed through
 
 ## Context
 
@@ -114,7 +115,7 @@ fan2go reads both sensors every 5s too, and averages the last 6 readings
 
 ### Curves
 
-Starting points, to be tuned once the new board is in:
+Starting points, in use since 2026-12-13 (see "Results"):
 
 | Curve | 1% (fan minimum) | 40% | 100% |
 |---|---|---|---|
@@ -507,6 +508,47 @@ systemctl stop vm-gpu-temp-poller
 ```bash
 systemctl start vm-gpu-temp-poller
 ```
+
+## Results (2026-12-13)
+
+Set up by hand on the host as in the steps above, with fan2go 0.16.0.
+
+**First run.** fan2go measured both fans:
+
+| Fan | Min PWM | Start PWM | Max PWM |
+|---|---|---|---|
+| `cha_fan1` | 1 | 1 | 255 |
+| `cha_fan2` (the hub) | 27 | 27 | 255 |
+
+`cha_fan1` never stops even at the lowest PWM. The hub's 3-pin fans stop
+below 27/255.
+
+**Idle.** With the VM stopped and the CPU idle, both headers were under
+`MANUAL CONTROL` at the curve's floor:
+
+| Fan | PWM | Speed |
+|---|---|---|
+| CHA_FAN1 | 2% | 375 RPM |
+| Hub | 14% | 170 RPM |
+
+The hub held about 170 RPM from 14% to 35% PWM. It seems to keep a floor
+speed for its 3-pin fans.
+
+**Under GPU load.** The fans followed the hotter card up and back down:
+
+| GPU (hottest card) | CHA_FAN1 | Hub |
+|---|---|---|
+| about 60 °C | 37%, 593 RPM | 46%, 598 RPM |
+| about 65 °C | 56%, 847 RPM | 64%, 805 RPM |
+| 53 °C, cooling | 32%, 515 RPM | 42%, 539 RPM |
+
+The hub's RPM tracks its PWM above the floor, so its tach reading is good.
+
+**One killed read.** fan2go first ran with its `cmd` sensor still on
+`vm-gpu-temp`, the direct `qm` script. It logged one `sensor vm_gpu:
+signal: killed`, which is its 2s timeout. It kept the last value and went on
+controlling the fans. The sensor was then switched to `vm-gpu-temp-cached`,
+and the cached reader returned the live value.
 
 ## Consequences
 

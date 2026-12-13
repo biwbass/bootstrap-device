@@ -795,12 +795,13 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
    on.
 
 6. **Case fans follow the GPU temperature (ADR 0004).** The host can't read
-   the passed-through cards' temperature, so fan2go on the host reads it
-   from VM 201 through the guest agent (`qm guest exec ... nvidia-smi`), and
-   the chassis fans follow the hotter of the CPU and the GPUs. The BIOS
-   settings, the script, the fan2go config and the checks are in
+   the passed-through cards' temperature. A poller unit on the host reads it
+   from VM 201 through the guest agent (`qm guest exec ... nvidia-smi`) and
+   caches it, and fan2go makes the chassis fans follow the hotter of the CPU
+   and the GPUs. The BIOS settings, the scripts, the units, the fan2go config
+   and the checks are in
    [docs/adr/0004-case-fans-follow-gpu-temperature.md](docs/adr/0004-case-fans-follow-gpu-temperature.md).
-   It waits on the replacement board (homelab-infra#126).
+   Live on the host since 2026-12-13.
 
 ## Control-Plane Taint
 
