@@ -550,6 +550,11 @@ signal: killed`, which is its 2s timeout. It kept the last value and went on
 controlling the fans. The sensor was then switched to `vm-gpu-temp-cached`,
 and the cached reader returned the live value.
 
+**Failure paths.** Both checks from step 8 passed. With the guest agent in
+the VM stopped, and then with the poller on the host stopped, the sensor went
+to 75 °C and the fans went to full. They came back down once each was
+started again.
+
 ## Consequences
 
 - **The host has one more hand-made piece.** A rebuild of the host must
