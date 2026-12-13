@@ -129,8 +129,16 @@ modprobe nct6775 && echo nct6775 > /etc/modules-load.d/nct6775.conf
 dmesg | grep -i nct6775
 ```
 
-Expect `ROG CROSSHAIR VIII HERO` (or the WI-FI variant), and a line about the
-NCT6798D found through ASUS WMI. Then `sensors` should list an
+Expect `ROG CROSSHAIR VIII HERO` (or the WI-FI variant), and
+`nct6775: Found NCT6798D or compatible chip at 0x2e:0x290`. The driver
+prints the same line whether it reached the chip through ASUS WMI or
+directly. What matters is that there's no ACPI resource conflict:
+
+```bash
+dmesg | grep -iE 'nct67|conflict'
+```
+
+Then `sensors` should list an
 `nct6798-isa-*` chip with `fan1`…`fan7` and a `k10temp-pci-*` chip with
 `Tctl`.
 
