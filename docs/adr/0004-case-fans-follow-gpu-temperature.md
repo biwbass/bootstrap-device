@@ -37,13 +37,14 @@ What is already true:
 | Question | Decision |
 |---|---|
 | Where fan control runs | On the Proxmox host. Only it can write the fan PWM registers. |
-| How the host learns the GPU temperature | `qm guest exec 201 -- nvidia-smi ...` through the QEMU guest agent, every 5s. The hottest card wins. |
-| What drives the fans | [fan2go](https://github.com/markusressel/fan2go), with a `cmd` sensor for the GPU and a `hwmon` sensor (`k10temp` Tctl) for the CPU. Each case fan follows the `maximum` of a CPU curve and a GPU curve. |
+| How the host learns the GPU temperature | `qm guest exec 201 -- nvidia-smi ...` through the QEMU guest agent, every 5s, from a small poller unit that caches the result in `/run/vm-gpu-temp`. The hottest card wins. |
+| What drives the fans | [fan2go](https://github.com/markusressel/fan2go) 0.16.0, with a `cmd` sensor that reads the cache, and a `hwmon` sensor (`k10temp` Tctl) for the CPU. Each case fan follows the `maximum` of a CPU curve and a GPU curve. |
 | Which fans | The chassis headers only. `CPU_FAN` and the pump headers stay on the BIOS curve. |
 | VM stopped or asleep | Report 30 °C: the GPU is idle, so the CPU curve drives the fans. |
 | VM booting (no reading in its first 5 minutes) | Report 45 °C: the driver isn't loaded yet and the GPU is idle. |
 | VM running, no reading after that | Report 75 °C: the fans speed up, since something is wrong and the GPU may be busy. |
-| `qm` itself fails, or the script hangs | No value. fan2go marks the sensor stale and sets those fans to full (`onSensorFailure: max`). |
+| `qm` itself fails or hangs | Report 75 °C. |
+| The poller stops (cache older than 30s) | Report 75 °C. The `cmd` sensor never fails, because in 0.16.0 one failed read makes fan2go give that fan back to the BIOS until fan2go restarts. |
 | fan2go stops | It restores each fan's previous mode, the BIOS curve (`controlMode.onExit: restore`, the default). |
 
 ## Options considered
@@ -69,23 +70,42 @@ fallback if the software path proves unreliable.
 
 **`fancontrol` (lm-sensors).** It takes only hwmon inputs, so the GPU reading
 would need a fake hwmon device. fan2go takes a command as a sensor, and has
-`maximum` curves and per-fan failure handling built in. Rejected.
+`maximum` curves built in. Rejected.
+
+**fan2go running `qm` directly as its `cmd` sensor.** That was the first
+design. fan2go 0.16.0 gives a `cmd` sensor a fixed 2s timeout, and when a
+read fails the fan's controller restores the BIOS mode and stops. Two `qm`
+calls can take most of that 2s, and a slow guest agent would then silently
+end GPU-driven control until fan2go restarts. (The `onSensorFailure` and
+`cmd.timeout` settings that would handle this exist only on fan2go's master
+branch, not in 0.16.0.) Rejected in favour of a cache.
 
 ## How it works
 
-`/usr/local/sbin/vm-gpu-temp` (below) prints the hottest card's
-temperature in millidegrees, which is what fan2go wants from a `cmd`
-sensor. It asks `qm status 201 --verbose` first, so a stopped VM costs one
-quick call and no guest-agent timeout.
+Three pieces, all on the host:
+
+- **`/usr/local/sbin/vm-gpu-temp`** (below) prints the hottest card's
+  temperature in millidegrees, which is what fan2go wants from a `cmd`
+  sensor. It asks `qm status 201 --verbose` first, so a stopped VM costs one
+  quick call and no guest-agent timeout. It always prints a value and exits
+  0.
+- **`vm-gpu-temp-poller.service`** runs it every 5s, under a 10s
+  `timeout`, and writes the result atomically to `/run/vm-gpu-temp`. If the
+  script fails or hangs, it writes 75000.
+- **`/usr/local/sbin/vm-gpu-temp-cached`** is fan2go's `cmd` sensor. It
+  prints the cached value if the file is under 30s old and holds a number,
+  and 75000 otherwise. It reads one small file, so it finishes far inside
+  fan2go's 2s, and it never fails.
 
 `qm guest exec` runs `nvidia-smi` as root inside the VM and prints JSON with
 the output in `out-data`. The script reads only numbers from it and clamps
 them to 0–120 °C, so a guest can't feed it anything else. The host already
 trusts the VM's root, so this adds no new trust.
 
-fan2go polls every 5s. Each poll is two `qm` calls of about half a second
-each, mostly Perl start-up. That is far below what a host with one guest
-notices.
+The poller makes two `qm` calls every 5s, of about half a second each,
+mostly Perl start-up. That is far below what a host with one guest notices.
+fan2go reads both sensors every 5s too, and averages the last 6 readings
+(30s), which stands in for the hysteresis that 0.16.0's linear curves lack.
 
 ### Curves
 
@@ -219,9 +239,8 @@ BOOTING_MC=45000   # VM up for under BOOT_GRACE s with no reading yet
 UNKNOWN_MC=75000   # VM up, no reading: run the fans fast
 BOOT_GRACE=300
 
-# No status at all is a failure: exit non-zero, and fan2go treats the
-# sensor as stale (onSensorFailure: max).
-status=$(qm status "$VMID" --verbose) || exit 1
+# Always print a value and exit 0: no status at all means run the fans fast.
+status=$(qm status "$VMID" --verbose) || { echo "$UNKNOWN_MC"; exit 0; }
 
 if ! grep -qx 'status: running' <<<"$status"; then
   echo "$STOPPED_MC"
@@ -263,6 +282,72 @@ temperature times 1000. It should match `nvidia-smi` in the VM.
 /usr/local/sbin/vm-gpu-temp
 ```
 
+**The poller.** `/usr/local/sbin/vm-gpu-temp-poller`, mode `0755`:
+
+```bash
+#!/bin/bash
+# Caches VM 201's hottest GPU temperature in /run/vm-gpu-temp every 5s, for
+# fan2go's cmd sensor (vm-gpu-temp-cached). Design: bootstrap-device ADR 0004.
+set -u
+OUT=/run/vm-gpu-temp
+while true; do
+  v=$(timeout 10 /usr/local/sbin/vm-gpu-temp) || v=
+  [[ "$v" =~ ^[0-9]+$ ]] || v=75000
+  printf '%s\n' "$v" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"
+  sleep 5
+done
+```
+
+`/etc/systemd/system/vm-gpu-temp-poller.service`:
+
+```ini
+[Unit]
+Description=Cache VM 201's GPU temperature for fan2go (ADR 0004)
+After=pve-cluster.service
+Before=fan2go.service
+
+[Service]
+ExecStart=/usr/local/sbin/vm-gpu-temp-poller
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`qm` reads the VM's config from the Proxmox cluster filesystem, hence
+`After=pve-cluster.service`.
+
+**fan2go's sensor.** `/usr/local/sbin/vm-gpu-temp-cached`, mode `0755`:
+
+```bash
+#!/bin/bash
+# fan2go's cmd sensor: the cached GPU temperature, or 75 °C if the cache is
+# missing, stale or garbled. It must never fail: in fan2go 0.16.0 one failed
+# read hands the fan back to the BIOS until fan2go restarts.
+f=/run/vm-gpu-temp
+now=$(date +%s)
+mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=0
+v=$(head -c 16 "$f" 2>/dev/null)
+if (( now - mtime <= 30 )) && [[ "$v" =~ ^[0-9]+$ ]]; then
+  echo "$v"
+else
+  echo 75000
+fi
+```
+
+Start the poller and check the cache:
+
+```bash
+systemctl daemon-reload && systemctl enable --now vm-gpu-temp-poller
+```
+
+```bash
+/usr/local/sbin/vm-gpu-temp-cached
+```
+
+Expect the same value as `vm-gpu-temp`.
+
 ### 6. fan2go's config
 
 `/etc/fan2go/fan2go.yaml`. The channels are this board's, from step 4.
@@ -273,9 +358,11 @@ The header table below the config says which is which.
 # Design: bootstrap-device docs/adr/0004-case-fans-follow-gpu-temperature.md
 dbPath: /var/lib/fan2go/fan2go.db
 
-# Each GPU poll is two qm calls; 5s is plenty for case fans. A sensor with no
-# reading for 10 polls (50s) is stale.
+# 5s is plenty for case fans, and matches the GPU poller. Averaging the last
+# 6 readings (30s) stands in for hysteresis, which 0.16.0's linear curves
+# don't have.
 tempSensorPollingRate: 5s
+tempRollingWindowSize: 6
 
 sensors:
   - id: cpu_tctl
@@ -284,9 +371,8 @@ sensors:
       channel: 1
   - id: vm_gpu
     cmd:
-      exec: /usr/local/sbin/vm-gpu-temp
+      exec: /usr/local/sbin/vm-gpu-temp-cached
       args: []
-      timeout: 10s
 
 curves:
   - id: cpu_curve
@@ -296,8 +382,6 @@ curves:
         - 50: 1%
         - 70: 40%
         - 85: 100%
-      hysteresis:
-        down: 3
   - id: gpu_curve
     linear:
       sensor: vm_gpu
@@ -305,8 +389,6 @@ curves:
         - 45: 1%
         - 60: 40%
         - 75: 100%
-      hysteresis:
-        down: 3
   - id: case_curve
     function:
       type: maximum
@@ -323,7 +405,6 @@ fans:
       pwmChannel: 2
     neverStop: true
     curve: case_curve
-    onSensorFailure: max
 
   # CHA_FAN2: the case's Nexus+ 2 hub. It reports the RPM of its first
   # socket only, so that socket must hold a fan (see below).
@@ -334,7 +415,6 @@ fans:
       pwmChannel: 3
     neverStop: true
     curve: case_curve
-    onSensorFailure: max
 ```
 
 **The board's headers, as `fan2go detect` numbers them** (seen
@@ -368,8 +448,7 @@ a fan has moved into the first socket.
 - **If it still reads 0,** give `cha_fan2` a fixed floor before starting
   fan2go, since its analysis can't measure a fan with no RPM: `minPwm: 89`
   (the BIOS's idle duty for the chassis headers, which these fans are known
-  to run at), `startPwm: 110`, and `sanityCheck: { fanStalled: { enabled:
-  false } }`.
+  to run at) and `startPwm: 110`.
 
 Then validate it:
 
@@ -377,13 +456,15 @@ Then validate it:
 fan2go config validate
 ```
 
-The field names follow fan2go 0.16.0's example config. If `validate` rejects
-one, go by the example config shipped with the installed version.
+It must print no `Unknown configuration key` warnings. The keys here are
+checked against fan2go 0.16.0's source. Its master branch's example config
+has newer keys (`onSensorFailure`, `cmd.timeout`, `hysteresis`,
+`fanStalled`) that 0.16.0 doesn't know.
 
 ### 7. Run it
 
 First check that the hub's first socket now holds a fan, and that `fan3`
-reads an RPM (step 6). On its first start, fan2go measures each fan. It
+reads an RPM (step 6), and that the poller is running (step 5). On its first start, fan2go measures each fan. It
 stops and ramps the fans one at a time to learn their PWM-to-RPM curve. Do
 this with the VM stopped and the host idle.
 
@@ -409,13 +490,23 @@ Check the failure path too. Stop the guest agent in the VM for a minute:
 systemctl stop qemu-guest-agent
 ```
 
-The script should print `75000`, and the fans should speed up. Start the
-agent again afterwards.
+`vm-gpu-temp-cached` should print `75000` within 10s, and the fans should
+speed up. Start the agent again afterwards. Then do the same with the
+poller: stop it, and after 30s `vm-gpu-temp-cached` should print `75000`
+while `journalctl -u fan2go` shows no sensor errors.
+
+```bash
+systemctl stop vm-gpu-temp-poller
+```
+
+```bash
+systemctl start vm-gpu-temp-poller
+```
 
 ## Consequences
 
 - **The host has one more hand-made piece.** A rebuild of the host must
-  redo steps 2–7. The script and the config are in this ADR, so nothing is
+  redo steps 2–7. The scripts, the units and the config are in this ADR, so nothing is
   lost but the time.
 - **A second card needs no change.** The script takes the hottest card.
 - **Host power-off (ADR 0003) is unaffected.** When the host is off the fans
@@ -426,3 +517,7 @@ agent again afterwards.
 - **The guest agent becomes load-bearing for cooling.** It already is for
   shutdown (ADR 0001). If it hangs while the VM runs, the fans run fast,
   which is noisy but safe.
+- **The cache keeps fan2go's sensor from ever failing.** fan2go 0.16.0
+  gives up on a fan after one failed sensor read. If a later fan2go release
+  is installed, `onSensorFailure: max` and `cmd.timeout` would let the
+  poller go, but the cache costs little and works on any version.
