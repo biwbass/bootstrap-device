@@ -325,22 +325,16 @@ fans:
     curve: case_curve
     onSensorFailure: max
 
-  # CHA_FAN2, a splitter with no tach (it reads 0 RPM while the fans spin),
-  # so fan2go can't measure where these fans stall. 89 is the BIOS's idle
-  # duty for the chassis headers, which they're known to run at.
+  # CHA_FAN2: the case's Nexus+ 2 hub. It reports the RPM of its first
+  # socket only, so that socket must hold a fan (see below).
   - id: cha_fan2
     hwmon:
       platform: nct6798
       rpmChannel: 3
       pwmChannel: 3
     neverStop: true
-    minPwm: 89
-    startPwm: 110
     curve: case_curve
     onSensorFailure: max
-    sanityCheck:
-      fanStalled:
-        enabled: false
 ```
 
 **The board's headers, as `fan2go detect` numbers them** (seen
@@ -351,23 +345,31 @@ share the BIOS's idle duty of 89, and 5–7 sit at 255):
 |---|---|---|
 | 1 | CPU_FAN | the CPU cooler, left on the BIOS curve |
 | 2 | CHA_FAN1 | case fan, with RPM |
-| 3 | CHA_FAN2 | case fans on a splitter, no RPM |
+| 3 | CHA_FAN2 | the Meshify 2's Nexus+ 2 fan hub (RPM of its first socket) |
 | 4 | CHA_FAN3 | empty |
 | 5–7 | H_AMP, W_PUMP+, AIO_PUMP | empty |
 
 `CPU_OPT` shows only through `asusec`, which reads but can't set speeds. The
 board drives it from the CPU_FAN signal, so a fan on it follows the CPU.
 
-**The splitter on CHA_FAN2 passes PWM but no tach.** The fans on it need
-a large splitter to run. Checked by eye on 2026-12-13: they don't report a
-speed, but their speed does follow the temperature, so the header's PWM
-signal reaches them. The example config doesn't say what fan2go's first-run
-analysis does for a fan whose tach reads 0, so look at them on the first
-start too: they should keep spinning, and speed up under GPU load. If fan2go
-stops them or won't start them, there are two fixes:
-- Plug the fan with a tach into the splitter's tach branch. That is usually
-  the branch with all four wires.
-- Or raise `minPwm`.
+**The fan hub on CHA_FAN2 needs a fan in its first socket.** The Meshify 2
+ships a Nexus+ 2 hub behind the motherboard tray. It takes SATA power from the
+PSU and one PWM lead to a board header, and every fan on it follows that
+header. It reports the RPM of its first socket only: the one next to the SATA
+and motherboard cables. Fractal's support pages say that socket needs a fan.
+
+On 2026-12-13 the first socket was empty. CHA_FAN2 read 0 RPM, though the
+fans on the hub spun and followed the temperature. The config above assumes
+a fan has moved into the first socket.
+
+- **Do that at the next power-off, before step 7.** Don't swap fans while
+  the host is running.
+- **After the move,** `sensors | grep '^fan3'` must show an RPM.
+- **If it still reads 0,** give `cha_fan2` a fixed floor before starting
+  fan2go, since its analysis can't measure a fan with no RPM: `minPwm: 89`
+  (the BIOS's idle duty for the chassis headers, which these fans are known
+  to run at), `startPwm: 110`, and `sanityCheck: { fanStalled: { enabled:
+  false } }`.
 
 Then validate it:
 
@@ -380,9 +382,10 @@ one, go by the example config shipped with the installed version.
 
 ### 7. Run it
 
-On its first start, fan2go measures each fan. It stops and ramps the fans
-one at a time to learn their PWM-to-RPM curve. Do this with the VM stopped
-and the host idle.
+First check that the hub's first socket now holds a fan, and that `fan3`
+reads an RPM (step 6). On its first start, fan2go measures each fan. It
+stops and ramps the fans one at a time to learn their PWM-to-RPM curve. Do
+this with the VM stopped and the host idle.
 
 ```bash
 systemctl enable --now fan2go
