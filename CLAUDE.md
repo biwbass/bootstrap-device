@@ -48,7 +48,10 @@ each playbook does. The GitOps side (Argo CD apps) is in
 ## GitHub
 
 - **Ask before filing issues or posting comments,** unless the task says
-  otherwise.
+  otherwise. The exception: replies in review threads started by the LLM
+  reviewer (`llm-review-biwbass`). Answer those without asking. Say what was
+  fixed, with the commit, or why it wasn't. Replies to people, top-level PR
+  comments and new issues still need an OK.
 - **Never merge a PR** without the user's go-ahead.
 - **Branch off up-to-date `main`.** Merged PRs land on GitHub first, so run
   `git fetch origin` and work from `origin/main`.
