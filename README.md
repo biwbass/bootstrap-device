@@ -84,12 +84,13 @@ again. That is an infinite redirect loop, and it looks like a broken
 certificate when it isn't — the cert is fine, the redirect is the bug.
 
 **Dex SSO login is the one deliberate exception, not automated**: once Dex is
-up via GitOps, run `playbooks/argocd-dex-sso.yml` to patch
-`argocd-cm`/`argocd-secret` in the `argocd` namespace and wire the ArgoCD
-login page to Dex as an external OIDC provider. It's not part of `main.yml`'s
+up via GitOps, run `playbooks/argocd-dex-sso.yml` to put the Dex client
+secret into `argocd-secret` in the `argocd` namespace. That's all it does:
+`argocd-cm` (the URL and the Dex `oidc.config`) and `argocd-rbac-cm` are
+owned by homelab-infra's `apps/argocd-config`. It's not part of `main.yml`'s
 automatic chain since Dex itself doesn't exist until `root-app.yaml` has
-synced, and the shared client secret still needs generating/sealing on both
-sides first (see below).
+synced, and the shared client secret has to be set on both sides first (see
+below).
 
 ### Ansible Vault
 
@@ -118,10 +119,9 @@ ansible-playbook -i inventory/hosts.yml \
 ```
 
 **Coordination with `homelab-infra`**: the same generated secret value must
-also be sealed into that repo's
-`apps/dex-config/manifests/oidc-client-secrets-sealedsecret.yaml` under
-`ARGOCD_CLIENT_SECRET` — Dex and ArgoCD must agree on the client secret for
-SSO to work. Generate it once here, then seal it there.
+also be in OpenBao at `secret/dex/oidc-clients`, key `ARGOCD_CLIENT_SECRET`,
+which Dex reads — Dex and ArgoCD must agree on the client secret for SSO to
+work. Generate it once here, then put it there.
 
 ## etcd Encryption at Rest
 
