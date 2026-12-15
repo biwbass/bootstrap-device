@@ -506,25 +506,29 @@ nodeSelector:
 
 ### GPU passthrough and driver
 
-Issue #60. The 3080 Ti is passed through whole, and the driver is installed
-on the VM by Ansible, not by the GPU Operator.
+Issue #60. The two 3080 Tis are passed through whole, and the driver is
+installed on the VM by Ansible, not by the GPU Operator.
 
 **Proxmox host (done by hand, once).** `pve` boots with GRUB, and IOMMU is on
-by default on this AMD board. The card (`0c:00.0` `10de:2208`) and its audio
-function (`0c:00.1` `10de:1aef`) are alone in IOMMU group 29.
+by default on this AMD board. The two cards (both `10de:2208`, RTX 3080 Ti)
+sit at `07:00.0` and `08:00.0`, each with an HD-audio function (`10de:1aef`)
+at `.1`. They sat at `0c:00` before a 2026-12-15 BIOS reset renumbered the
+bus; see [docs/troubleshooting.md](docs/troubleshooting.md).
 
-- `/etc/modprobe.d/vfio.conf` binds both to `vfio-pci` (`ids=10de:2208,10de:1aef`,
-  with softdeps ahead of `snd_hda_intel` and `nouveau`). vfio modules are
-  loaded from `/etc/modules`.
+- `/etc/modprobe.d/vfio.conf` binds them to `vfio-pci` (`ids=10de:2208,10de:1aef`,
+  with softdeps ahead of `snd_hda_intel` and `nouveau`). The binding is by
+  device ID, so it survives the cards' PCI addresses moving. vfio modules
+  are loaded from `/etc/modules`.
 - `GRUB_CMDLINE_LINUX_DEFAULT` adds `iommu=pt initcall_blacklist=sysfb_init`.
-  The 5800X has no iGPU, so this card is the host's only display. The
+  The 5800X has no iGPU, so the passed-through cards are the host's only
+  displays. The
   sysfb blacklist stops the firmware framebuffer from holding its BAR, and
   as a result the host's own screen is blank after GRUB. Manage `pve` over
   SSH or the web UI.
 - VM 201 was already `machine: q35` and `bios: ovmf` with
   `pre-enrolled-keys=0` (no Secure Boot), so no firmware change was needed.
-  It now has `hostpci0: 0000:0c:00,pcie=1`, `memory: 49152` (no balloon),
-  `cores: 8` and `scsi1: local-lvm:500`.
+  It has `hostpci0: 0000:07:00,pcie=1` and `hostpci1: 0000:08:00,pcie=1`,
+  `memory: 49152` (no balloon), `cores: 8` and `scsi1: local-lvm:500`.
 - Passthrough pins all 48 GB of the VM's RAM while it runs. A VM with a
   `hostpci` device cannot be live-migrated or snapshotted with RAM state.
   Disk-only snapshots still work.
