@@ -576,6 +576,11 @@ ansible-playbook main.yml -i inventory/hosts.yml --limit gpu --check --diff
 ansible-playbook main.yml -i inventory/hosts.yml --limit gpu
 ```
 
+If the card ever stops showing up on the node after host-side maintenance,
+a BIOS reset can renumber the PCI bus and orphan the VM's `hostpci` address
+— see
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
 ### GPU power limit
 
 `roles/gpu_node` caps every NVIDIA GPU in the VM at
