@@ -24,7 +24,10 @@
 - name: Check the API certificate is OPNsense's and not about to expire
   ansible.builtin.assert:
     that:
-      - "'Will not expire' in proxmox_host_api_cert.stdout"
+      # -checkend exits 0 when the certificate outlives the window, 1 when it
+      # doesn't, other codes when the file can't be read. Its message
+      # differs between OpenSSL versions, so only the exit code is used.
+      - proxmox_host_api_cert.rc == 0
       - "'PVE Cluster Manager CA' not in proxmox_host_api_cert.stdout"
       - proxmox_host_api_cert_names | reject('in', proxmox_host_api_cert.stdout) | list | length == 0
     fail_msg: >-
