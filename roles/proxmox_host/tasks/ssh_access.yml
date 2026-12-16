@@ -75,7 +75,7 @@
   ansible.builtin.copy:
     dest: /etc/ssh/sshd_config.d/00-no-root-login.conf
     content: |
-      # {{ ansible_managed }}
+      # Managed by Ansible: bootstrap-device roles/proxmox_host. Local edits are overwritten.
       # Log in as {{ proxmox_host_admin_user }} and use sudo. bootstrap-device README, "Proxmox host".
       PermitRootLogin no
     owner: root
