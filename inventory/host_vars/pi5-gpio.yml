@@ -1,0 +1,6 @@
+---
+# containerd 2.x from Docker's containerd.io, for Kubernetes user namespaces
+# (hostUsers: false). See "containerd source per distribution" in the README
+# and biwbass/bootstrap-device#106. Drain the node before the first run with
+# this set: it restarts containerd.
+k8s_common_containerd_from_docker: true

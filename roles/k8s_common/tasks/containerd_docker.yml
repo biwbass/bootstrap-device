@@ -1,0 +1,143 @@
+---
+# containerd.io from Docker's apt repo, in place of the distribution's
+# containerd (issue #106). Imported from containerd.yml only for hosts with
+# k8s_common_containerd_from_docker set.
+#
+# Why: Debian 13 ships containerd 1.7, which cannot run pods with
+# `hostUsers: false` (Kubernetes user namespaces). Docker publishes trixie
+# arm64 builds of 2.x, bundles a matching runc, and fits the same pin-and-hold
+# pattern as the Kubernetes packages.
+#
+# containerd.io Conflicts/Replaces/Provides both `containerd` and `runc`, so
+# apt swaps Debian's packages out in the same transaction. Never install both.
+#
+# Installing restarts containerd, and with it every pod on the node: drain
+# the node first. See "containerd source per distribution" in the README.
+
+- name: Refuse containerd.io on anything but Debian
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == "Debian"
+    fail_msg: >-
+      k8s_common_containerd_from_docker is set on {{ inventory_hostname }},
+      which runs {{ ansible_distribution }}. Only the Debian Pi workers take
+      containerd.io; Ubuntu nodes keep Ubuntu's containerd package.
+    quiet: true
+
+- name: Install apt prerequisites for Docker's repo
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - python3-debian
+    state: present
+
+# Fetched on the control node, checked against the pinned fingerprint there,
+# then copied out, so a host never trusts a key nobody has checked. No
+# run_once: with the `when` on the import, run_once would skip every host
+# whenever the first host in the batch did not opt in.
+#
+# check_mode: false so --check can still verify and copy the key. It only
+# writes a public key to /tmp on the control node.
+- name: Fetch Docker's apt signing key
+  delegate_to: localhost
+  check_mode: false
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/debian/gpg
+    dest: /tmp/docker-apt-key.asc
+    mode: "0644"
+  register: k8s_common_docker_key_fetch
+  until: k8s_common_docker_key_fetch is succeeded
+  retries: 5
+  delay: 15
+
+# Needs gpg on the control node. `--show-keys` only reads the file: nothing
+# is imported into a keyring.
+- name: Read the fingerprint of Docker's apt signing key
+  delegate_to: localhost
+  check_mode: false
+  ansible.builtin.command: gpg --show-keys --with-colons /tmp/docker-apt-key.asc
+  register: k8s_common_docker_key_colons
+  changed_when: false
+
+# The first fpr record is the primary key's. Exactly one primary key is
+# allowed, so a file that gained a second key fails here too.
+- name: Check Docker's apt signing key against the pinned fingerprint
+  ansible.builtin.assert:
+    that:
+      - k8s_common_docker_key_pubs | length == 1
+      - k8s_common_docker_key_fprs | first == docker_apt_key_fingerprint
+    fail_msg: >-
+      Docker's apt signing key does not match docker_apt_key_fingerprint
+      ({{ docker_apt_key_fingerprint }}); got
+      {{ k8s_common_docker_key_fprs | join(', ') }}. Do not update the pin
+      without checking the new key against Docker's install docs.
+    quiet: true
+  vars:
+    k8s_common_docker_key_pubs: "{{ k8s_common_docker_key_colons.stdout_lines | select('match', '^pub:') | list }}"
+    k8s_common_docker_key_fprs: >-
+      {{ k8s_common_docker_key_colons.stdout_lines | select('match', '^fpr:')
+         | map('split', ':') | map(attribute=9) | list }}
+
+- name: Ensure apt keyrings directory exists
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Install Docker's apt signing key
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.copy:
+    src: /tmp/docker-apt-key.asc
+    dest: /etc/apt/keyrings/docker.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Add Docker's apt repository
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: deb
+    uris: https://download.docker.com/linux/debian
+    suites: "{{ ansible_distribution_release }}"
+    components: stable
+    signed_by: /etc/apt/keyrings/docker.asc
+  register: k8s_common_docker_repo
+
+# A pin bump on a node that already has containerd.io fails here with "Held
+# packages were changed": unhold first (README). That is the guard working,
+# as for the Kubernetes packages; do not add allow_change_held_packages.
+- name: Install containerd.io (pinned)
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    name: "containerd.io={{ containerd_package_version }}"
+    state: present
+    update_cache: "{{ k8s_common_docker_repo is changed }}"
+  notify: Restart containerd
+  # In --check on a node without the repo yet, apt has no index for it and
+  # would fail on "No package matching". Say what would happen instead.
+  when: not (ansible_check_mode and k8s_common_docker_repo is changed)
+
+- name: Report the containerd.io install that --check cannot simulate
+  ansible.builtin.debug:
+    msg: >-
+      Docker's repo is not configured yet, so --check cannot resolve
+      containerd.io. A real run installs containerd.io={{ containerd_package_version }},
+      removes Debian's containerd and runc, regenerates config.toml and
+      restarts containerd.
+  when: ansible_check_mode and k8s_common_docker_repo is changed
+
+# os-patch.yml's dist-upgrade leaves held packages alone.
+- name: Hold containerd.io at the pinned version
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.dpkg_selections:
+    name: containerd.io
+    selection: hold
