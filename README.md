@@ -321,13 +321,12 @@ against `dbSizeInUse`; if the gap is large, `etcdctl defrag` reclaims it.
 
 ### What ships alongside each snapshot
 
-Three files share a timestamp on every run:
+Two files share a timestamp on every run:
 
 | File | Why |
 | --- | --- |
 | `etcd-<ts>.db.gz` | The snapshot itself |
 | `pki-<ts>.tar.gz` | `/etc/kubernetes/pki` — **required to make the snapshot restorable** |
-| `sealed-secrets-keys-<ts>.yaml` | The Sealed Secrets controller key |
 
 **The PKI is not optional.** An etcd snapshot restores *data*, but every
 ServiceAccount token inside it was signed by `sa.key`, and every kubelet and
@@ -337,19 +336,10 @@ freshly generated CA and you get a cluster holding all the right data in which
 nothing can authenticate and no node can rejoin. They share a timestamp so the
 matching pair is obvious at 3am.
 
-The Sealed Secrets key is shipped because losing it makes every SealedSecret in
-git permanently undecryptable. It is technically already inside the snapshot —
-it is a Secret in `kube-system` — but recovering it that way means restoring
-etcd first *and* having the at-rest encryption key to hand. The direct copy
-turns a three-step recovery into one step. Its export is best-effort by design:
-it is the only part of the run that needs a working apiserver, and a snapshot
-taken while the API is down is exactly the snapshot worth keeping, so a failure
-there never fails the run.
-
-Both are pruned on the same retention as the snapshots, and both are written
-mode 0600. Treat the export as a secret store: it holds CA private keys, the
-Sealed Secrets key, and etcd snapshots whose ConfigMaps are plaintext. The
-IP-restricted export and `No mapping` squash are doing real work.
+The PKI is pruned on the same retention as the snapshots, and written mode
+0600. Treat the export as a secret store: it holds CA private keys and etcd
+snapshots whose ConfigMaps are plaintext. The IP-restricted export and `No
+mapping` squash are doing real work.
 
 ### Restoring
 
@@ -1330,8 +1320,10 @@ For builds, configure the mirror on buildx instead, per workflow:
 
 Argo CD clones `homelab-infra` over **https as a dedicated, read-only GitHub
 App**, not anonymously. That is what allows the repository to be private. It
-replaced an SSH deploy key. The `biwbass` org can turn deploy keys off for every
-repository at once, and that happened when the repository was transferred in.
+replaced an SSH deploy key, which has since been deleted along with its
+`homelab-infra-repo` Secret. The `biwbass` org can turn deploy keys off for
+every repository at once, and that happened when the repository was
+transferred in.
 homelab-infra's `docs/argocd-github-app.md` has the full design.
 
 The App holds exactly **Contents: read** and **Metadata: read**, on selected
@@ -1380,9 +1372,8 @@ Things that are easy to miss:
   `raw.githubusercontent.com`. That URL only resolves while the repository is
   public.
 - A `repository` Secret whose `url` matches a repoURL **exactly** takes
-  precedence over a `repo-creds` match. The old deploy-key Secret
-  (`homelab-infra-repo`) has an `ssh` URL, so it doesn't shadow the https
-  repoURLs.
+  precedence over a `repo-creds` match. Don't add one for an https
+  `homelab-infra` URL, or it will shadow the App credential.
 
 ## MLX Inference Host (pi.dev)
 
