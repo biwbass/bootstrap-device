@@ -1,0 +1,56 @@
+---
+- name: Read VM 201's config
+  ansible.builtin.command: qm config {{ proxmox_host_gpu_vmid }}
+  register: proxmox_host_vm_config
+  changed_when: false
+  check_mode: false
+
+# net0 keeps the MAC the VM already has: nothing depends on it (the address
+# comes from cloud-init), and it stays out of this repo.
+- name: Compare VM 201's config with its settings
+  vars:
+    proxmox_host_vm_cfg: >-
+      {{ dict(proxmox_host_vm_config.stdout_lines
+              | map('regex_findall', '^([^:]+): (.*)$')
+              | select | map('first')) }}
+    proxmox_host_vm_mac: >-
+      {{ proxmox_host_vm_cfg.net0 | default('') | regex_search('[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}') }}
+    proxmox_host_vm_want: >-
+      {{ proxmox_host_vm_desired
+         | combine({'net0': 'virtio=' ~ proxmox_host_vm_mac ~ ',bridge=' ~ proxmox_host_gpu_vm_bridge}) }}
+  ansible.builtin.set_fact:
+    proxmox_host_vm_cfg_now: "{{ proxmox_host_vm_cfg }}"
+    proxmox_host_vm_set: >-
+      {%- set ns = namespace(out=[]) -%}
+      {%- for k, v in proxmox_host_vm_want.items() -%}
+      {%-   if (proxmox_host_vm_cfg[k] | default('') | string) != (v | string) -%}
+      {%-     set ns.out = ns.out + ['--' ~ k, v | string] -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ ns.out }}
+    proxmox_host_vm_delete: >-
+      {{ proxmox_host_vm_cfg.keys() | select('match', '^hostpci[0-9]+$')
+         | reject('in', proxmox_host_vm_want.keys() | list) | list }}
+
+- name: Set VM 201's settings that differ
+  ansible.builtin.command:
+    argv: >-
+      {{ ['qm', 'set', proxmox_host_gpu_vmid | string] + proxmox_host_vm_set
+         + (['--delete', proxmox_host_vm_delete | join(',')] if proxmox_host_vm_delete else []) }}
+  when: (proxmox_host_vm_set | length > 0) or (proxmox_host_vm_delete | length > 0)
+  changed_when: true
+  notify: Remind about VM 201's next start
+
+# The disks are made once, at build time, and never touched again here.
+- name: Check VM 201 has its disks
+  ansible.builtin.assert:
+    that:
+      - proxmox_host_vm_cfg_now.efidisk0 is defined
+      - proxmox_host_vm_cfg_now.scsi0 is defined
+      - proxmox_host_vm_cfg_now.scsi1 is defined
+      - proxmox_host_vm_cfg_now.ide2 | default('') is search('cloudinit')
+    fail_msg: >-
+      VM {{ proxmox_host_gpu_vmid }} is missing its EFI disk, root disk (scsi0),
+      models disk (scsi1) or cloud-init drive (ide2). Current config:
+      {{ proxmox_host_vm_config.stdout }}
+    quiet: true

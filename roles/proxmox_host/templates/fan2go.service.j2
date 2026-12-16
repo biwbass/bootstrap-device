@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=fan2go: case fans follow the CPU and VM {{ proxmox_host_gpu_vmid }}'s GPUs (ADR 0004)
+After=lm-sensors.service
+
+[Service]
+ExecStart=/usr/local/bin/fan2go -c /etc/fan2go/fan2go.yaml --no-style
+Restart=always
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

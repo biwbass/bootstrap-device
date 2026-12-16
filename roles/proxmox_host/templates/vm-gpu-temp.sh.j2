@@ -1,0 +1,45 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Prints the hottest GPU in VM {{ proxmox_host_gpu_vmid }}, in millidegrees Celsius, for fan2go.
+# Design: bootstrap-device docs/adr/0004-case-fans-follow-gpu-temperature.md
+set -u -o pipefail
+
+VMID={{ proxmox_host_gpu_vmid }}
+STOPPED_MC={{ proxmox_host_gpu_temp_stopped_mc }}   # VM off: the GPU is idle, let the CPU curve decide
+BOOTING_MC={{ proxmox_host_gpu_temp_booting_mc }}   # VM up for under BOOT_GRACE s with no reading yet
+UNKNOWN_MC={{ proxmox_host_gpu_temp_unknown_mc }}   # VM up, no reading: run the fans fast
+BOOT_GRACE={{ proxmox_host_gpu_temp_boot_grace }}
+
+# Always print a value and exit 0: no status at all means run the fans fast.
+status=$(qm status "$VMID" --verbose) || { echo "$UNKNOWN_MC"; exit 0; }
+
+if ! grep -qx 'status: running' <<<"$status"; then
+  echo "$STOPPED_MC"
+  exit 0
+fi
+
+uptime=$(awk '$1 == "uptime:" { print $2 }' <<<"$status")
+
+# out-data holds one line per card. Keep only whole numbers in a sane range.
+temp=$(qm guest exec "$VMID" --timeout 3 -- \
+         nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits \
+       2>/dev/null |
+       perl -MJSON::PP -0777 -ne '
+         my $r = eval { decode_json($_) } or exit;
+         exit if ($r->{exitcode} // 1) != 0;
+         my $max;
+         for (split /\n/, $r->{"out-data"} // "") {
+           s/\s+//g;
+           next unless /^\d{1,3}$/ && $_ <= 120;
+           $max = $_ if !defined $max || $_ > $max;
+         }
+         print $max if defined $max;
+       ')
+
+if [ -n "$temp" ]; then
+  echo $(( temp * 1000 ))
+elif [ "${uptime:-0}" -lt "$BOOT_GRACE" ]; then
+  echo "$BOOTING_MC"
+else
+  echo "$UNKNOWN_MC"
+fi

@@ -1,0 +1,122 @@
+---
+# ADR 0004, steps 2-7. The BIOS part (chassis headers in PWM mode, Q-Fan left
+# on for CPU_FAN and the pumps) stays by hand.
+
+# The fan channels in proxmox_host_fans are this board's. On another board
+# they could name a pump header.
+- name: Read the board name
+  ansible.builtin.slurp:
+    src: /sys/class/dmi/id/board_name
+  register: proxmox_host_board_name
+
+- name: Check the board is the one the fan channels were mapped on
+  ansible.builtin.assert:
+    that:
+      - proxmox_host_fan_board_name in (proxmox_host_board_name.content | b64decode)
+    fail_msg: >-
+      The board is '{{ proxmox_host_board_name.content | b64decode | trim }}',
+      not '{{ proxmox_host_fan_board_name }}'. Remap the chassis fans with
+      `fan2go detect` (ADR 0004 step 4), update proxmox_host_fans and
+      proxmox_host_fan_board_name, then run again.
+    quiet: true
+
+- name: Install lm-sensors
+  ansible.builtin.apt:
+    name: lm-sensors
+    state: present
+
+# The NCT6798D Super I/O. The kernel reaches it on this board through ASUS
+# WMI, so no acpi_enforce_resources=lax.
+- name: Load the fan controller driver on every boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/nct6775.conf
+    content: "nct6775\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load the fan controller driver now
+  community.general.modprobe:
+    name: nct6775
+    state: present
+
+# A release binary, not a package. get_url skips the download when the file
+# already has this checksum.
+- name: Install fan2go {{ fan2go_version }}
+  ansible.builtin.get_url:
+    url: "https://github.com/markusressel/fan2go/releases/download/{{ fan2go_version }}/fan2go-linux-amd64"
+    dest: /usr/local/bin/fan2go
+    checksum: "sha256:{{ fan2go_sha256 }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart fan2go
+
+- name: Create fan2go's directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/fan2go
+    - /var/lib/fan2go
+
+- name: Install the GPU temperature scripts
+  ansible.builtin.template:
+    src: "{{ item }}.sh.j2"
+    dest: "/usr/local/sbin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - vm-gpu-temp
+    - vm-gpu-temp-poller
+    - vm-gpu-temp-cached
+  notify: Restart the GPU temperature poller
+
+- name: Install the poller and fan2go units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: vm-gpu-temp-poller.service.j2, unit: vm-gpu-temp-poller.service }
+    - { src: fan2go.service.j2, unit: fan2go.service }
+  loop_control:
+    label: "{{ item.unit }}"
+  notify:
+    - Reload systemd
+    - Restart the GPU temperature poller
+    - Restart fan2go
+
+# validate runs fan2go against the new file before it replaces the old one.
+# The binary isn't there yet in check mode on a fresh host.
+- name: Write fan2go's config
+  ansible.builtin.template:
+    src: fan2go.yaml.j2
+    dest: /etc/fan2go/fan2go.yaml
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/local/bin/fan2go -c %s config validate
+  notify: Restart fan2go
+
+- name: Flush handlers so the units are loaded before they are started
+  ansible.builtin.meta: flush_handlers
+
+- name: Start the GPU temperature poller
+  ansible.builtin.systemd_service:
+    name: vm-gpu-temp-poller.service
+    enabled: true
+    state: started
+
+- name: Start fan2go
+  ansible.builtin.systemd_service:
+    name: fan2go.service
+    enabled: true
+    state: started
+  when: proxmox_host_fan2go_enabled | bool

@@ -652,8 +652,9 @@ homelab-infra `apps/gpu-power`. The decision is in
   the Pis. It starts VM 201 through the Proxmox API when a GPU pod is Pending.
   When the node is idle, it cordons and drains it, checks the result, then
   calls the API's `shutdown`, never `stop`.
-- **Its Proxmox token is limited.** It has only `VM.PowerMgmt` and `VM.Audit`
-  on `/vms/201`, and is held in a SealedSecret.
+- **Its Proxmox token is limited.** It has `VM.PowerMgmt` and `VM.Audit` on
+  `/vms/201`, plus `Sys.PowerMgmt` on the node and `VM.Audit` on `/vms` for
+  host power-off (ADR 0003). The secret is in OpenBao.
 - **The Node is kept while the VM is off.** It stays cordoned and labelled
   `power.homelab.internal/state=asleep`. Its DaemonSet pods stay bound to it,
   shown as not ready.
@@ -668,7 +669,7 @@ annotation `power.homelab.internal/hold=awake` on the Node first.
 [docs/adr/0003-gpu-host-power-off-wake-on-lan.md](docs/adr/0003-gpu-host-power-off-wake-on-lan.md).
 Once the VM has been asleep for 30 minutes and no other guest runs, gpu-power
 shuts down the Proxmox host as well, and wakes it with Wake-on-LAN when GPU
-work arrives. It needs step 5 of "Done by hand on Proxmox" below.
+work arrives. Its grants are set by `playbooks/proxmox-host.yml`; see [Proxmox host](#proxmox-host) below.
 
 ### Graceful node shutdown
 
@@ -720,41 +721,177 @@ The drop-in is read only with `--config-dir`, which
 already-joined node, run that playbook first; the role fails with a clear
 message if the flag is missing.
 
-### Done by hand on Proxmox
+### Proxmox host
 
-None of this is in Ansible: the Proxmox host is not in the inventory. Run
-on the host as root. The design is in ADR 0001, "Proxmox API token".
+`playbooks/proxmox-host.yml` (role `roles/proxmox_host`) sets up the Proxmox
+host `pve` that runs VM 201. Everything on it is now in the play except the
+BIOS and the API tokens' secrets. The host is in the `proxmox` inventory
+group. `main.yml` never touches it.
 
-1. **A role, a user and a token with power over VM 201 only.** A
-   privilege-separated token gets the intersection of its user's permissions
-   and its own, so both get the role, on `/vms/201` only:
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml --check --diff -K
+```
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml -K
+```
+
+It logs in as you (`ssh pve`) and uses sudo, so `-K` asks for your sudo
+password. A fresh host has no sudo and no user yet, so its first run is
+different (see "On a rebuilt host" below).
+
+**What it manages, in order:**
+
+- **Your login.** `proxmox_host_admin_user`, with the key in
+  `proxmox_host_admin_pubkey_file` (`~/.ssh/id_ed25519.pub`, the one you
+  already use for `pve`), in the `sudo` group. sudo asks for your password:
+  unlike the cluster nodes, there's no passwordless rule, and the play
+  removes one if it finds it. The play never sets or sees the password.
+  Root login over SSH is turned off with
+  `PermitRootLogin no` in `/etc/ssh/sshd_config.d/00-no-root-login.conf`. The
+  play does that only when it got in as a non-root user through sudo, so the
+  same way in still works afterwards. It then checks the setting sshd
+  actually uses. Proxmox's own `root@pam` web login is separate and
+  untouched.
+- **GPU passthrough** ([GPU passthrough and driver](#gpu-passthrough-and-driver)).
+  `/etc/modprobe.d/vfio.conf`, the vfio modules in `/etc/modules` and
+  `GRUB_CMDLINE_LINUX_DEFAULT` (`proxmox_host_grub_cmdline`, the whole
+  value). A change rebuilds the initramfs and `grub.cfg`, then ends with a
+  reminder to reboot. The play never reboots the host, because that takes
+  the GPU node down too. With nothing pending, it checks that every NVIDIA
+  function is on `vfio-pci`.
+- **Networking.** `/etc/network/interfaces` from `proxmox_host_bridges`: one
+  bridge per onboard port, and `ethtool -s <port> wol g` on each port in
+  `proxmox_host_wol_ports`. The management bridge's address and the gateway
+  are copied from the running host's facts, so they never appear in this
+  repo and the play can't move the host to another address. The file is
+  syntax-checked by ifupdown2 before it's written, then applied with
+  `ifreload -a` (`proxmox_host_network_apply: false` leaves that to you).
+  Port names follow the board: after a board swap, check `ip -br link` and
+  fix `proxmox_host_bridges` first. The play stops if a port is missing.
+- **API users, roles and ACLs.** `proxmox_host_api_users`:
+  - `gpu-power@pve` (ADR 0001 "Proxmox API token", ADR 0003 section 5), with
+    `K8sGpuPower` on `/vms/201`, `K8sGpuHost` on `/nodes/pve` and
+    `K8sGuestAudit` on `/vms`. Its token is privilege-separated, so every
+    grant goes to the user and to the token.
+  - `certpush@pve`, which OPNsense's ACME client uses to upload the
+    certificate, with `CertUpload` on `/nodes/pve`.
+
+  Each piece is read first and changed only if it's missing or different.
+- **The API certificate, checked only.** OPNsense pushes the
+  `*.jordanthomas.site` wildcard. The play fails if
+  `/etc/pve/local/pveproxy-ssl.pem` is self-signed, doesn't cover
+  `proxmox_host_api_cert_names`, or expires within 14 days. Any of those
+  means the push has stopped.
+- **VM 201.** If the VM exists, the play compares its config with
+  `proxmox_host_gpu_vm_settings` and the GPU addresses in
+  `proxmox_host_gpu_pci`, then runs `qm set` with only what differs.
+  `hostpci` entries it doesn't expect are removed. `net0` keeps its MAC.
+  `ipconfig0` and `nameserver` are built when the play runs: the address is
+  the VM's DNS name as the host resolves it, and the prefix and gateway are
+  the host's. Disks are checked, never resized or removed. Hardware changes
+  wait for the VM's next start. A changed cloud-init setting gives the VM a
+  new instance ID, so its next boot re-runs first-boot modules and makes new
+  SSH host keys.
+
+  If the VM is missing, the play builds it, stopped. It uses the Ubuntu
+  24.04 cloud image (`ubuntu_cloud_image_release` and its checksum in
+  `inventory/group_vars/all.yml`), an imported root disk grown to
+  `proxmox_host_gpu_vm_root_size`, a new 500 GB models disk, an EFI disk
+  without Secure Boot keys, the cloud-init drive and your SSH key. The
+  vendor snippet `/var/lib/vz/snippets/base-vendor.yaml` installs the guest
+  agent. It's kept byte for byte as the live VM's, because a change could
+  give that VM a new cloud-init instance ID and new SSH host keys. So it
+  doesn't fix the short hostname: on a new VM, write
+  `prefer_fqdn_over_hostname: true` to
+  `/etc/cloud/cloud.cfg.d/99-fqdn-hostname.cfg`, set the hostname, and check
+  `uname -n` ([the node-name trap](#the-node-name-trap)). The play prints
+  these steps. Then run `main.yml --limit gpu`.
+- **Case fans that follow the GPU temperature**
+  ([ADR 0004](docs/adr/0004-case-fans-follow-gpu-temperature.md), steps
+  2–7). lm-sensors, `nct6775`, fan2go (`fan2go_version` and
+  `fan2go_sha256` in `inventory/group_vars/all.yml`), the
+  `vm-gpu-temp` scripts, the poller and fan2go units, and
+  `/etc/fan2go/fan2go.yaml`. The config is checked with
+  `fan2go config validate` before it's written. The channels in
+  `proxmox_host_fans` are this board's, so the play refuses any board other
+  than `proxmox_host_fan_board_name`.
+
+**The first run on the live host.** These files were written by hand, so
+expect the first `--check --diff` to differ in comments and layout. A change
+to `vfio.conf` or `/etc/modules` rebuilds the initramfs and asks for a
+reboot, even when the binding itself is the same. Read the GRUB line in the
+diff carefully: the play sets the whole value. After that, a second run must
+report `changed=0`.
+
+**On a rebuilt host:**
+
+1. Install Proxmox with the management address on `vmbr0`.
+2. The first run goes in as root, because there's no sudo and no user yet.
+   Copy your key to root (this asks for root's password), then run the play
+   with `proxmox_host_bootstrap`:
 
    ```bash
-   pveum role add K8sGpuPower --privs "VM.Audit,VM.PowerMgmt"
-   pveum user add gpu-power@pve --comment "k8s gpu-power controller (VM 201 power only)"
-   pveum acl modify /vms/201 --users gpu-power@pve --roles K8sGpuPower
-   pveum user token add gpu-power@pve controller --privsep 1
-   pveum acl modify /vms/201 --tokens 'gpu-power@pve!controller' --roles K8sGpuPower
+   ssh-copy-id root@pve.internal
    ```
 
-   `token add` prints the secret once. It goes straight into the `gpu-power`
-   SealedSecret in homelab-infra (`kubeseal`), never into a file in either
-   repo.
+   ```bash
+   ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml -u root -e proxmox_host_bootstrap=true
+   ```
 
-2. **Check the token sees nothing else.**
+   That run installs sudo, makes your user with your key, and does everything
+   else as root. It leaves root SSH login on. Your user has no password yet,
+   so set one, still as root:
+
+   ```bash
+   ssh -t root@pve.internal passwd jordanthomas
+   ```
+
+   Check that `ssh pve` works and `sudo -v` takes your password, then run
+   the `-K` command. That run, as you, turns root login off.
+3. Set `proxmox_host_fan2go_enabled: false` for the first run. fan2go's first
+   start stops and ramps each fan to measure it, so start it with the VM
+   stopped and the host idle (ADR 0004, step 7), then set it back to `true`.
+
+There are no vzdump backups of VM 201, so a rebuild builds it from scratch
+and rejoins it to the cluster.
+
+#### Still done by hand
+
+1. **The BIOS.** These settings:
+   - IOMMU on, Wake-on-LAN on, and ErP off (it cuts standby power to the NIC).
+   - Chassis fan headers in PWM mode, with Q-Fan left on for `CPU_FAN` and
+     the pumps.
+   - "Restore on AC power loss" is still unchecked (homelab-infra#126).
+
+   **Keep a copy on the USB key.** A BIOS update or a CMOS reset wipes these
+   settings, and an update usually clears the profiles saved on the board
+   too. In the BIOS, open Tool → ASUS User Profile, then use "Save to
+   USB" (or "Save Profile to USB") onto the FAT32 key left in the host. Save
+   again after every BIOS change. To restore, use "Load from USB" in the
+   same place. A profile usually loads only on the BIOS version that saved
+   it, so after an update check the settings above by hand, then save a new
+   profile.
+
+2. **API token secrets.** `pveum` prints a token's secret only once, so the
+   play never creates tokens. It stops with the command to run, and with
+   where the secret goes:
+   - `gpu-power@pve!controller`: OpenBao, for gpu-power's `ExternalSecret`
+     (homelab-infra `apps/gpu-power`).
+   - `certpush@pve!acme` (not privilege-separated): OPNsense's ACME
+     automation for Proxmox VE.
+
+   Never put a secret in a file. Then run the play again for the token's
+   ACLs, and check them:
 
    ```bash
    pveum user permissions 'gpu-power@pve!controller'
    ```
 
-   Expect `/vms/201` with `VM.Audit` and `VM.PowerMgmt`, and no other path.
+   Expect `/vms/201` with `VM.Audit` and `VM.PowerMgmt`, `/nodes/pve` with
+   `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and nothing else.
 
-3. **TLS.** The API is served on the Proxmox host's domain with a publicly
-   trusted certificate, so the controller verifies it with the system CA
-   bundle. Nothing is pinned and TLS is never skipped. Call the API by that
-   domain, not by address, or the certificate will not match.
-
-4. **Reachability from the cluster.** The controller runs on a Pi. From a
+3. **Reachability from the cluster.** gpu-power runs on a Pi. Check from a
    throwaway pod pinned to a Pi:
 
    ```bash
@@ -763,45 +900,12 @@ on the host as root. The design is in ADR 0001, "Proxmox API token".
      -- curl -sS -o /dev/null -w '%{http_code}\n' https://<proxmox-domain>:8006/api2/json/version
    ```
 
-   No `-k`, so this checks what the controller needs: the domain resolves
-   from a pod, the port is open, and the certificate verifies. `401` means
-   all three work and the API answered (there was no token). A resolve error
-   means the cluster's DNS does not know the domain. A certificate error
-   means the name does not match the certificate. A timeout means a firewall
-   or VLAN rule between the cluster network and the Proxmox host is in the
-   way. If a reverse proxy serves the API on 443, drop `:8006`.
-
-5. **Host power-off (ADR 0003).** gpu-power shuts the whole host down once
-   the VM has been asleep for 30 minutes, so the token needs two more
-   grants. `Sys.PowerMgmt` on the node lets it shut the host down.
-   `VM.Audit` on `/vms` lets it see every guest, so it won't shut the host
-   down under another one. The Proxmox node is `pve`:
-
-   ```bash
-   pveum role add K8sGpuHost --privs "Sys.PowerMgmt"
-   pveum role add K8sGuestAudit --privs "VM.Audit"
-   pveum acl modify /nodes/pve --users gpu-power@pve --roles K8sGpuHost
-   pveum acl modify /nodes/pve --tokens 'gpu-power@pve!controller' --roles K8sGpuHost
-   pveum acl modify /vms --users gpu-power@pve --roles K8sGuestAudit
-   pveum acl modify /vms --tokens 'gpu-power@pve!controller' --roles K8sGuestAudit
-   pveum user permissions 'gpu-power@pve!controller'
-   ```
-
-   Expect `/nodes/pve` with `Sys.PowerMgmt`, `/vms` with `VM.Audit`, and
-   `/vms/201` as before. Then check that Wake-on-LAN works from a full
-   power-off: shut the host down from the UI and send a packet from a Pi
-   (`wakeonlan <host-mac>`). Finally, add `wol-mac` to the SealedSecret
-   (homelab-infra `apps/gpu-power/README.md`). That switches the host stage
-   on.
-
-6. **Case fans follow the GPU temperature (ADR 0004).** The host can't read
-   the passed-through cards' temperature. A poller unit on the host reads it
-   from VM 201 through the guest agent (`qm guest exec ... nvidia-smi`) and
-   caches it, and fan2go makes the chassis fans follow the hotter of the CPU
-   and the GPUs. The BIOS settings, the scripts, the units, the fan2go config
-   and the checks are in
-   [docs/adr/0004-case-fans-follow-gpu-temperature.md](docs/adr/0004-case-fans-follow-gpu-temperature.md).
-   Live on the host since 2026-12-13.
+   There's no `-k`, so this checks what the controller needs. A `401` means
+   it works: the domain resolves, the port is open, the certificate verifies,
+   and the API answered with no token. A resolve error means the cluster's
+   DNS doesn't know the domain. A certificate error means the name doesn't
+   match the certificate. A timeout means a firewall or VLAN rule is in the
+   way.
 
 ## Control-Plane Taint
 

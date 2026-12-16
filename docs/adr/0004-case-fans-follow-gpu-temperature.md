@@ -559,7 +559,9 @@ started again.
 
 - **The host has one more hand-made piece.** A rebuild of the host must
   redo steps 2–7. The scripts, the units and the config are in this ADR, so nothing is
-  lost but the time.
+  lost but the time. *Amended 2026-12-16:* steps 2–7 are now
+  `playbooks/proxmox-host.yml` (README, "Proxmox host"). The BIOS step is
+  still by hand.
 - **A second card needs no change.** The script takes the hottest card.
 - **Host power-off (ADR 0003) is unaffected.** When the host is off the fans
   are off. On shutdown fan2go hands the fans back to the BIOS.

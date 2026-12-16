@@ -1,0 +1,24 @@
+---
+# The Proxmox host that runs the GPU worker. Each file is one of the pieces
+# that used to be done by hand; see the README, "Proxmox host".
+- name: Set up the admin login and turn off root SSH
+  ansible.builtin.import_tasks: ssh_access.yml
+
+- name: Bind the GPUs to vfio-pci
+  ansible.builtin.import_tasks: vfio.yml
+
+- name: Write the network config
+  ansible.builtin.import_tasks: network.yml
+
+- name: Give the API clients their users, roles and ACLs
+  ansible.builtin.import_tasks: api_access.yml
+
+- name: Check the API certificate OPNsense pushes
+  ansible.builtin.import_tasks: api_cert.yml
+
+- name: Build or enforce VM 201
+  ansible.builtin.import_tasks: vm.yml
+
+- name: Make the case fans follow the GPU temperature
+  ansible.builtin.import_tasks: fan_control.yml
+  when: proxmox_host_fan_control | bool
