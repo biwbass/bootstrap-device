@@ -17,6 +17,11 @@ proxmox_host_vfio_ids:
   - "10de:2208"
   - "10de:1aef"
 
+# Extra vfio-pci options. disable_vga=1 keeps the cards' legacy VGA ranges
+# out of the host's VGA arbitration: they are its only display, and the host
+# never uses them (the screen is blank after GRUB anyway).
+proxmox_host_vfio_options: "disable_vga=1"
+
 # Host drivers that would otherwise grab the cards first.
 proxmox_host_vfio_softdeps:
   - snd_hda_intel
