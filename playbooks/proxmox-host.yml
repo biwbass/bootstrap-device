@@ -44,6 +44,10 @@
   hosts: proxmox
   become: "{{ not (proxmox_host_bootstrap | default(false) | bool) }}"
   become_method: ansible.builtin.sudo
+  # A handler notified before a later task fails still runs (the initramfs
+  # rebuild, above all): the next run sees the file unchanged and wouldn't
+  # notify it again.
+  force_handlers: true
 
   # playbooks/roles is a symlink to the repo's roles/, where main.yml's live.
   roles:

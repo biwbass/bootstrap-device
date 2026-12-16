@@ -29,7 +29,10 @@
   loop_control:
     label: "{{ item.name }}"
 
-# ifupdown2 checks the new file's syntax before it replaces the old one.
+# ifupdown2 checks the new file's syntax before it replaces the old one. Its
+# check also fails on a warning that `bridge-fd 0` is outside 2-255, though 0
+# is Proxmox's own default and the delay is unused with STP off. That one
+# warning is let through; any other output fails the check.
 - name: Write /etc/network/interfaces
   vars:
     proxmox_host_mgmt_facts: >-
@@ -40,5 +43,8 @@
     owner: root
     group: root
     mode: "0644"
-    validate: /usr/sbin/ifup --all --syntax-check --interfaces %s
+    validate: >-
+      /bin/sh -c 'out=$(/usr/sbin/ifup --all --syntax-check --interfaces "$1" 2>&1);
+      rest=$(echo "$out" | grep -v "bridge-fd: value of out range" | grep -v "^ *$");
+      [ -z "$rest" ] || { echo "$rest" >&2; exit 1; }' _ %s
   notify: Reload the network
