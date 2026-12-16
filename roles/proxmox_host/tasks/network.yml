@@ -1,0 +1,44 @@
+---
+# /etc/network/interfaces: the bridges, their ports and Wake-on-LAN. The
+# management address and gateway are copied from the running host's facts, so
+# the template can't move the host to another address and none is stored in
+# this public repo.
+- name: Check the management bridge has the host's address and default route
+  vars:
+    proxmox_host_mgmt: "{{ (proxmox_host_bridges | selectattr('management') | first).name }}"
+  ansible.builtin.assert:
+    that:
+      - proxmox_host_bridges | selectattr('management') | list | length == 1
+      - ansible_facts[proxmox_host_mgmt].ipv4.address is defined
+      - ansible_facts.default_ipv4.interface | default('') == proxmox_host_mgmt
+    fail_msg: >-
+      Expected one management bridge ({{ proxmox_host_mgmt }}) holding the
+      host's address and default route. Facts say the default route is on
+      '{{ ansible_facts.default_ipv4.interface | default('none') }}'. Fix
+      proxmox_host_bridges before writing /etc/network/interfaces.
+    quiet: true
+
+- name: Check every bridge port exists
+  ansible.builtin.assert:
+    that: item.port in ansible_facts.interfaces
+    fail_msg: >-
+      {{ item.name }}'s port {{ item.port }} doesn't exist. Ports are named
+      after the board: check `ip -br link` and fix proxmox_host_bridges.
+    quiet: true
+  loop: "{{ proxmox_host_bridges }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# ifupdown2 checks the new file's syntax before it replaces the old one.
+- name: Write /etc/network/interfaces
+  vars:
+    proxmox_host_mgmt_facts: >-
+      {{ ansible_facts[(proxmox_host_bridges | selectattr('management') | first).name].ipv4 }}
+  ansible.builtin.template:
+    src: interfaces.j2
+    dest: /etc/network/interfaces
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/ifup --all --syntax-check --interfaces %s
+  notify: Reload the network

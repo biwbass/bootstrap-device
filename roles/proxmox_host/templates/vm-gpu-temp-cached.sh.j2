@@ -1,0 +1,14 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# fan2go's cmd sensor: the cached GPU temperature, or 75 °C if the cache is
+# missing, stale or garbled. fan2go 0.16.0 kills it after 2s, so it uses
+# bash builtins and forks only stat. Design: bootstrap-device ADR 0004.
+f=/run/vm-gpu-temp
+mtime=$(stat -c %Y "$f" 2>/dev/null) || mtime=0
+v=
+{ read -r v < "$f"; } 2>/dev/null
+if (( EPOCHSECONDS - mtime <= 30 )) && [[ "$v" =~ ^[0-9]{1,6}$ ]]; then
+  echo "$v"
+else
+  echo {{ proxmox_host_gpu_temp_unknown_mc }}
+fi

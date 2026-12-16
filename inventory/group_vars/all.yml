@@ -147,3 +147,18 @@ cluster_cordon_annotation: homelab.local/cordoned-by
 # two run outside the cluster, so Prometheus cannot see them. Best effort: a
 # failed heartbeat is logged and never fails a backup. Empty turns it off.
 backup_heartbeat_url: "https://n8n.jordanthomas.site/webhook/backup-heartbeat"
+
+# fan2go on the Proxmox host (roles/proxmox_host, ADR 0004). A plain release
+# binary, so the checksum is pinned with it: take it from the release's asset
+# digest (`gh api repos/markusressel/fan2go/releases`). Before a bump, check
+# fan2go.yaml's keys against that release's source, not master's example: 0.16.0
+# lacks onSensorFailure, cmd.timeout, hysteresis and fanStalled.
+fan2go_version: "0.16.0"
+fan2go_sha256: "92e198af68b8d9e34bb1491b2a6a5e369239422c4d6a364fbc9474c4dc3818fe"
+
+# Ubuntu 24.04 cloud image for building the GPU worker VM from scratch
+# (roles/proxmox_host). A dated release, so the checksum stays valid: take
+# both from https://cloud-images.ubuntu.com/releases/noble/ and its SHA256SUMS.
+# Only a new VM uses it; cloud-init upgrades packages on first boot.
+ubuntu_cloud_image_release: "20261213"
+ubuntu_cloud_image_sha256: "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2"

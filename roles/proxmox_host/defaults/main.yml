@@ -1,0 +1,218 @@
+---
+# The Proxmox host that runs the GPU worker (VM 201). Everything here was
+# first done by hand: README "Done by hand on Proxmox", ADR 0003 and ADR 0004.
+# Run by playbooks/proxmox-host.yml only; main.yml never touches the host.
+
+# The guest that owns the GPUs, and the Proxmox node name it runs on.
+proxmox_host_node: pve
+proxmox_host_gpu_vmid: 201
+
+# ---------------------------------------------------------------------------
+# GPU passthrough (README "GPU passthrough and driver", issue #60)
+# ---------------------------------------------------------------------------
+
+# vendor:device IDs bound to vfio-pci at boot. The 3080 Ti and its HDMI audio
+# function. Both cards are the same model, so one pair of IDs covers both.
+proxmox_host_vfio_ids:
+  - "10de:2208"
+  - "10de:1aef"
+
+# Host drivers that would otherwise grab the cards first.
+proxmox_host_vfio_softdeps:
+  - snd_hda_intel
+  - nouveau
+
+proxmox_host_vfio_modules:
+  - vfio
+  - vfio_iommu_type1
+  - vfio_pci
+
+# The whole GRUB_CMDLINE_LINUX_DEFAULT value, not a fragment, so the diff shows
+# exactly what boots. `iommu=pt` keeps the host's own DMA off the IOMMU's slow
+# path. `initcall_blacklist=sysfb_init` stops the firmware framebuffer holding
+# the only GPU's BAR (the 5800X has no iGPU), at the cost of a blank host
+# screen after GRUB.
+proxmox_host_grub_cmdline: "quiet iommu=pt initcall_blacklist=sysfb_init"
+
+# ---------------------------------------------------------------------------
+# Your login (ssh_access.yml): a sudo user with your key; root can't SSH in.
+# ---------------------------------------------------------------------------
+
+proxmox_host_admin_user: jordanthomas
+# Read on the machine running Ansible: the public half of the key you already
+# use for `ssh pve`.
+proxmox_host_admin_pubkey_file: "~/.ssh/id_ed25519.pub"
+
+# ---------------------------------------------------------------------------
+# Networking (/etc/network/interfaces)
+# ---------------------------------------------------------------------------
+
+# One bridge per onboard port. The management bridge's address and the
+# gateway are read from the host's facts when the play runs, never stored
+# here: the repo is public. On a fresh install the Proxmox installer sets them.
+# Port names follow the board: check `ip -br link` after a board swap.
+proxmox_host_bridges:
+  - name: vmbr0
+    port: enp5s0
+    management: true
+  # Carries no host address. Its port is the one Wake-on-LAN works on from a
+  # full power-off (homelab-infra#126), so gpu-power's wol-mac is its MAC.
+  - name: vmbr1
+    port: enp4s0
+    management: false
+
+# Ports that get `ethtool -s <port> wol g` when they come up.
+proxmox_host_wol_ports:
+  - enp5s0
+  - enp4s0
+
+# false writes the file but leaves `ifreload -a` to you.
+proxmox_host_network_apply: true
+
+# ---------------------------------------------------------------------------
+# The API certificate. OPNsense's ACME client pushes it as certpush@pve, so
+# the play only checks it and never writes it.
+# ---------------------------------------------------------------------------
+
+# Names the certificate must cover. gpu-power calls the API by one of them.
+proxmox_host_api_cert_names:
+  - "*.jordanthomas.site"
+# Fail when it expires within this many days: Let's Encrypt certificates
+# last 90 and OPNsense renews them well before 30, so this means the push stopped.
+proxmox_host_api_cert_min_days: 14
+
+# ---------------------------------------------------------------------------
+# Proxmox users, roles and ACLs for the API clients
+# ---------------------------------------------------------------------------
+
+proxmox_host_api_roles:
+  - name: K8sGpuPower
+    privs: [VM.Audit, VM.PowerMgmt]
+  - name: K8sGpuHost
+    privs: [Sys.PowerMgmt]
+  - name: K8sGuestAudit
+    privs: [VM.Audit]
+  - name: CertUpload
+    privs: [Sys.Modify]
+
+# Users and their tokens. A token's secret is printed once by
+# `pveum user token add`, so the play never creates tokens: it stops with the
+# command to run, and secret_home says where the secret goes. With
+# privsep: true a token gets the intersection of its user's grants and its
+# own, so every ACL is granted to both; with false it inherits the user's.
+proxmox_host_api_users:
+  # ADR 0001 "Proxmox API token", ADR 0003 section 5.
+  - user: gpu-power@pve
+    comment: "gpu-power controller (homelab-infra)"
+    token: controller
+    privsep: true
+    secret_home: "OpenBao, for gpu-power's ExternalSecret (homelab-infra apps/gpu-power)"
+    acls:
+      - { path: "/vms/{{ proxmox_host_gpu_vmid }}", role: K8sGpuPower }
+      - { path: "/nodes/{{ proxmox_host_node }}", role: K8sGpuHost }
+      - { path: /vms, role: K8sGuestAudit }
+  # OPNsense's ACME client uploads the wildcard certificate as this user.
+  - user: certpush@pve
+    comment: "OPNsense ACME cert push"
+    token: acme
+    privsep: false
+    secret_home: "OPNsense's ACME automation for Proxmox VE"
+    acls:
+      - { path: "/nodes/{{ proxmox_host_node }}", role: CertUpload }
+
+# ---------------------------------------------------------------------------
+# VM 201, the GPU worker (README "GPU passthrough and driver")
+# ---------------------------------------------------------------------------
+
+# The cards' PCI addresses (`lspci -D -d 10de:`), one hostpci entry each with
+# all functions. They move with the board and its slots: these are the
+# Crosshair VIII Hero's, both cards alone in their IOMMU groups.
+proxmox_host_gpu_pci:
+  - "0000:07:00"
+  - "0000:08:00"
+proxmox_host_gpu_count: "{{ proxmox_host_gpu_pci | length }}"
+
+proxmox_host_gpu_vm_name: gpu.k8s.internal
+proxmox_host_gpu_vm_storage: local-lvm
+proxmox_host_gpu_vm_bridge: vmbr0
+
+# Settings enforced on the VM with `qm set` when they differ. Changes to
+# hardware wait for the VM's next start. hostpci, net0 and ipconfig0 are
+# added from the values below.
+#
+# onboot is 0: after a host boot, gpu-power's `waking` state starts the VM
+# when GPU work wants it (ADR 0003 works with either setting).
+proxmox_host_gpu_vm_settings:
+  name: "{{ proxmox_host_gpu_vm_name }}"
+  ostype: l26
+  machine: q35
+  bios: ovmf
+  cpu: host
+  cores: "8"
+  # Passthrough pins all of it while the VM runs; a balloon can't give any back.
+  memory: "49152"
+  balloon: "0"
+  scsihw: virtio-scsi-single
+  agent: enabled=1
+  boot: order=scsi0
+  serial0: socket
+  vga: serial0
+  onboot: "0"
+  ciuser: jordanthomas
+  searchdomain: k8s.internal
+  cicustom: "vendor=local:snippets/base-vendor.yaml"
+
+# ipconfig0 and nameserver. The address is the VM's DNS name resolved on the
+# host when the play runs; the prefix and gateway are the host's own. So no
+# address is stored here.
+proxmox_host_gpu_vm_nameserver: "{{ ansible_facts.default_ipv4.gateway }}"
+
+# Only used when VM 201 doesn't exist yet. Its disks, built from the Ubuntu
+# 24.04 cloud image (not 26.04: the GPU Operator doesn't list it yet).
+proxmox_host_gpu_vm_root_size: 65024M
+proxmox_host_gpu_vm_models_size: 500
+# Public keys for ciuser, read on the machine running Ansible.
+proxmox_host_gpu_vm_sshkeys_file: "{{ proxmox_host_admin_pubkey_file }}"
+
+# ---------------------------------------------------------------------------
+# Case fans follow the GPU temperature (ADR 0004)
+# ---------------------------------------------------------------------------
+
+proxmox_host_fan_control: true
+
+# The fan channels below are this board's. Refuse to drive fans on any other.
+proxmox_host_fan_board_name: "ROG CROSSHAIR VIII HERO"
+
+# false installs and configures fan2go without starting it. Use it on a fresh
+# host: fan2go's first start stops and ramps each fan to measure it, which
+# should happen with the VM stopped and the host idle (ADR 0004 step 7).
+proxmox_host_fan2go_enabled: true
+
+# What vm-gpu-temp reports, in millidegrees, when it has no reading.
+proxmox_host_gpu_temp_stopped_mc: 30000 # VM off: GPU idle, CPU curve decides
+proxmox_host_gpu_temp_booting_mc: 45000 # VM up < boot grace, no reading yet
+proxmox_host_gpu_temp_unknown_mc: 75000 # VM up, no reading: fans fast
+proxmox_host_gpu_temp_boot_grace: 300
+
+# fan2go curves, °C to PWM %. Starting points from ADR 0004 "Curves".
+proxmox_host_fan_cpu_curve:
+  - { temp: 50, pwm: 1 }
+  - { temp: 70, pwm: 40 }
+  - { temp: 85, pwm: 100 }
+proxmox_host_fan_gpu_curve:
+  - { temp: 45, pwm: 1 }
+  - { temp: 60, pwm: 40 }
+  - { temp: 75, pwm: 100 }
+
+# The chassis headers fan2go drives, numbered as `fan2go detect` shows them.
+# CPU_FAN and the pump headers stay on the BIOS curve. min_pwm / start_pwm are
+# optional: only for a fan whose tach reads 0 (ADR 0004 step 6).
+proxmox_host_fans:
+  - id: cha_fan1
+    comment: "CHA_FAN1. Its tach works, so fan2go measures it on the first run."
+    channel: 2
+  - id: cha_fan2
+    comment: >-
+      CHA_FAN2: the case's Nexus+ 2 hub. It reports the RPM of its first
+      socket only, so that socket must hold a fan.
+    channel: 3

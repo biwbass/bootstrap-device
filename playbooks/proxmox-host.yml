@@ -1,0 +1,50 @@
+# The Proxmox host that runs the GPU worker (VM 201): everything on it that
+# used to be done by hand. See "Proxmox Host" in the README.
+#
+#   ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml --check --diff -K
+#   ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml -K
+#
+# It logs in as you (ssh pve) and uses sudo; -K asks for your password.
+#
+# WHAT IT DOES (roles/proxmox_host), in order
+#
+#   ssh access      your user, SSH key and sudo (with your password); root
+#                   SSH login off (only when this run itself got in without
+#                   root).
+#   vfio            vfio.conf, the vfio modules and the GRUB command line, so
+#                   both 3080 Tis go to vfio-pci at boot. Never reboots: a
+#                   change ends with a reminder to do it.
+#   network         /etc/network/interfaces: bridges, ports, Wake-on-LAN. The
+#                   address and gateway come from the host's facts.
+#   API access      gpu-power@pve and certpush@pve, their roles and ACLs.
+#                   Not tokens: a secret is shown once, so they are made by
+#                   hand.
+#   API cert        checked only: OPNsense's ACME client pushes it.
+#   VM 201          qm set whatever differs from its settings, or build it
+#                   from the Ubuntu cloud image if it's missing.
+#   fan control     lm-sensors, nct6775, fan2go, the GPU temperature poller
+#                   and fan2go's config (ADR 0004).
+#
+# STILL BY HAND (README "Proxmox host"): the BIOS (keep a profile on the USB
+# key) and the API tokens' secrets.
+#
+# Not in main.yml's chain: the host is not a Kubernetes node.
+#
+# FIRST RUN ON A FRESH HOST: no sudo yet and only root can log in, so go in as
+# root, without become. Copy your key to root first (it asks root's password):
+#
+#   ssh-copy-id root@pve.internal
+#   ansible-playbook -i inventory/hosts.yml playbooks/proxmox-host.yml -u root -e proxmox_host_bootstrap=true
+#
+# That installs sudo and makes your user with your key. Then, still as root,
+# set your password (`ssh -t root@pve.internal passwd jordanthomas`). Every later
+# run is the -K command at the top, as you; the first of those turns root SSH
+# login off.
+- name: Configure the Proxmox host
+  hosts: proxmox
+  become: "{{ not (proxmox_host_bootstrap | default(false) | bool) }}"
+  become_method: ansible.builtin.sudo
+
+  # playbooks/roles is a symlink to the repo's roles/, where main.yml's live.
+  roles:
+    - proxmox_host

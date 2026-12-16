@@ -1,0 +1,12 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Caches VM {{ proxmox_host_gpu_vmid }}'s hottest GPU temperature in /run/vm-gpu-temp every 5s, for
+# fan2go's cmd sensor (vm-gpu-temp-cached). Design: bootstrap-device ADR 0004.
+set -u
+OUT=/run/vm-gpu-temp
+while true; do
+  v=$(timeout 10 /usr/local/sbin/vm-gpu-temp) || v=
+  [[ "$v" =~ ^[0-9]+$ ]] || v={{ proxmox_host_gpu_temp_unknown_mc }}
+  printf '%s\n' "$v" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"
+  sleep 5
+done

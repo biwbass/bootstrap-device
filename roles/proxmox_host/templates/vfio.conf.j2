@@ -1,0 +1,7 @@
+# {{ ansible_managed }}
+# Hand VM 201's GPUs to vfio-pci before any host driver can claim them.
+# Design: bootstrap-device README, "GPU passthrough and driver".
+options vfio-pci ids={{ proxmox_host_vfio_ids | join(',') }}
+{% for mod in proxmox_host_vfio_softdeps %}
+softdep {{ mod }} pre: vfio-pci
+{% endfor %}

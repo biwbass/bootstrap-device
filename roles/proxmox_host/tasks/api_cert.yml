@@ -1,0 +1,36 @@
+---
+# Read-only. OPNsense's ACME client pushes the wildcard certificate to the API
+# as certpush@pve; a second writer here would fight it. This catches the push
+# having stopped, or the proxy having fallen back to Proxmox's own CA.
+- name: Read the API certificate
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -in
+      - /etc/pve/local/pveproxy-ssl.pem
+      - -noout
+      - -issuer
+      - -enddate
+      - -ext
+      - subjectAltName
+      - -checkend
+      - "{{ proxmox_host_api_cert_min_days | int * 86400 }}"
+  register: proxmox_host_api_cert
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Check the API certificate is OPNsense's and not about to expire
+  ansible.builtin.assert:
+    that:
+      - "'Will not expire' in proxmox_host_api_cert.stdout"
+      - "'PVE Cluster Manager CA' not in proxmox_host_api_cert.stdout"
+      - proxmox_host_api_cert_names | reject('in', proxmox_host_api_cert.stdout) | list | length == 0
+    fail_msg: >-
+      /etc/pve/local/pveproxy-ssl.pem is missing, self-signed, expires within
+      {{ proxmox_host_api_cert_min_days }} days, or doesn't cover
+      {{ proxmox_host_api_cert_names | join(', ') }}. OPNsense's ACME client
+      pushes it: check its Proxmox VE automation and the certpush@pve token.
+      {{ proxmox_host_api_cert.stdout }} {{ proxmox_host_api_cert.stderr }}
+    quiet: true

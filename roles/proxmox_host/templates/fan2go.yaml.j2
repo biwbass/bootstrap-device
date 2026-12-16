@@ -1,0 +1,63 @@
+# {{ ansible_managed }}
+# Case fans follow the hotter of the CPU and VM {{ proxmox_host_gpu_vmid }}'s GPUs.
+# Design: bootstrap-device docs/adr/0004-case-fans-follow-gpu-temperature.md
+dbPath: /var/lib/fan2go/fan2go.db
+
+# 5s is plenty for case fans, and matches the GPU poller. Averaging the last
+# 6 readings (30s) stands in for hysteresis, which 0.16.0's linear curves
+# don't have.
+tempSensorPollingRate: 5s
+tempRollingWindowSize: 6
+
+sensors:
+  - id: cpu_tctl
+    hwmon:
+      platform: k10temp
+      channel: 1
+  - id: vm_gpu
+    cmd:
+      exec: /usr/local/sbin/vm-gpu-temp-cached
+      args: []
+
+curves:
+  - id: cpu_curve
+    linear:
+      sensor: cpu_tctl
+      steps:
+{% for s in proxmox_host_fan_cpu_curve %}
+        - {{ s.temp }}: {{ s.pwm }}%
+{% endfor %}
+  - id: gpu_curve
+    linear:
+      sensor: vm_gpu
+      steps:
+{% for s in proxmox_host_fan_gpu_curve %}
+        - {{ s.temp }}: {{ s.pwm }}%
+{% endfor %}
+  - id: case_curve
+    function:
+      type: maximum
+      curves:
+        - cpu_curve
+        - gpu_curve
+
+fans:
+{% for fan in proxmox_host_fans %}
+  # {{ fan.comment | default(fan.id) | wordwrap(74) | replace('\n', '\n  # ') }}
+  - id: {{ fan.id }}
+    hwmon:
+      platform: nct6798
+      rpmChannel: {{ fan.channel }}
+      pwmChannel: {{ fan.channel }}
+    neverStop: true
+{% if fan.min_pwm is defined %}
+    minPwm: {{ fan.min_pwm }}
+{% endif %}
+{% if fan.start_pwm is defined %}
+    startPwm: {{ fan.start_pwm }}
+{% endif %}
+    curve: case_curve
+{% if not loop.last %}
+
+{% endif %}
+{% endfor %}

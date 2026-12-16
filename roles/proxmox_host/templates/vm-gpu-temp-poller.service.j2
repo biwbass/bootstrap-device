@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Cache VM {{ proxmox_host_gpu_vmid }}'s GPU temperature for fan2go (ADR 0004)
+# qm reads the VM's config from the Proxmox cluster filesystem.
+After=pve-cluster.service
+Before=fan2go.service
+
+[Service]
+ExecStart=/usr/local/sbin/vm-gpu-temp-poller
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
