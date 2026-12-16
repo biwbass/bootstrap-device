@@ -37,7 +37,7 @@
     argv: >-
       {{ ['qm', 'set', proxmox_host_gpu_vmid | string] + proxmox_host_vm_set
          + (['--delete', proxmox_host_vm_delete | join(',')] if proxmox_host_vm_delete else []) }}
-  when: proxmox_host_vm_set or proxmox_host_vm_delete
+  when: (proxmox_host_vm_set | length > 0) or (proxmox_host_vm_delete | length > 0)
   changed_when: true
   notify: Remind about VM 201's next start
 
