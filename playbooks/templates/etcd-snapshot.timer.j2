@@ -9,6 +9,9 @@ RandomizedDelaySec=300
 # Catch up after downtime: a control plane that was off overnight should take a
 # snapshot when it comes back, not silently skip until the next boundary.
 Persistent=true
+# And once soon after every boot, which ships a snapshot the shutdown hook
+# (etcd-snapshot-on-shutdown.service) staged without shipping.
+OnBootSec={{ etcd_snapshot_on_boot }}
 
 [Install]
 WantedBy=timers.target

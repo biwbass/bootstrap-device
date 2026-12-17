@@ -114,6 +114,26 @@ etcd_snapshot_nfs_mountpoint: /mnt/etcd-snapshots
 etcd_snapshot_nfs_options: "soft,nolock,timeo=150,retrans=3,noatime"
 # systemd kills a run that takes longer than this (TimeoutStartSec=).
 etcd_snapshot_timeout: 15min
+# An extra run this long after each boot. It ships a snapshot the shutdown hook
+# left behind, instead of waiting up to 6h for the next OnCalendar slot.
+etcd_snapshot_on_boot: 10min
+
+# Shutdown snapshot, taken inside the guest (bootstrap-device#111). When macOS
+# restarts for an update the Mac loses its path to the guest before the
+# runner's `vm-ctl snapshot` can run, so the guest takes its own. A service
+# holds a logind delay lock and takes a local-only snapshot on
+# PrepareForShutdown, before systemd starts stopping containers (etcd
+# included). The next timer run ships it.
+etcd_snapshot_shutdown_script: /usr/local/sbin/etcd-snapshot-on-shutdown.sh
+# logind waits at most this long for delay locks. The unattended-upgrades
+# package sets 30s today; pinned here so the hook doesn't depend on it.
+etcd_snapshot_inhibit_delay_max_sec: 30
+# The local snapshot is killed after this many seconds, inside the delay above.
+# A local run takes a few seconds.
+etcd_snapshot_shutdown_timeout: 25
+# Skip the shutdown snapshot if a staged one is newer than this many minutes:
+# the runner's `vm-ctl snapshot` or a timer run has just taken one.
+etcd_snapshot_shutdown_skip_if_newer_min: 10
 
 # Folders on the same export for cluster apps that back themselves up there,
 # created by playbooks/etcd-snapshot-backup.yml once its probe passes. An app's
