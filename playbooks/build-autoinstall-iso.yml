@@ -1,13 +1,12 @@
 ---
 # Builds a cloud-init NoCloud seed ISO so the Ubuntu Server installer runs
-# unattended inside the UTM VM — no manual TUI steps. Written against the 24.04
+# unattended inside the control-plane VM — no manual TUI steps. Written against the 24.04
 # installer; the control plane has since been release-upgraded to 26.04. Run locally
 # (this targets the Mac you're running Ansible from, not the VM):
 #
 #   ansible-playbook playbooks/build-autoinstall-iso.yml
 #
-# Then attach the resulting ISO as a second CD-ROM drive on the VM in UTM
-# and boot it.
+# Then attach the resulting ISO as a second CD-ROM drive on the VM and boot it.
 - name: Build Ubuntu autoinstall seed ISO
   hosts: localhost
   connection: local
@@ -113,4 +112,4 @@
       ansible.builtin.debug:
         msg: >-
           Seed ISO ready at {{ output_iso }} — attach it as a second CD-ROM
-          drive on the control-plane VM in UTM, then boot.
+          drive on the control-plane VM, then boot.
