@@ -1020,6 +1020,46 @@ ansible-playbook main.yml --limit control_plane --tags coredns --check --diff
 ansible-playbook main.yml --limit control_plane --tags coredns
 ```
 
+## CoreDNS Registry Rewrite
+
+Pods resolve `registry.jordanthomas.site` to the gateway's ClusterIP Service
+(`nginx-gateway-nginx` in `gateway`), not to its LAN LoadBalancer address.
+Cilium runs without kube-proxy replacement, so an egress NetworkPolicy sees a
+LoadBalancer address as a plain LAN address, not as the gateway pods. With the
+rewrite, the CI runners' policy can allow the gateway by label without naming
+any address (biwbass/homelab-infra#293, bootstrap-device#116). TLS doesn't
+change: clients still send `registry.jordanthomas.site` as SNI. Image pulls by
+containerd use the node's resolver and still go to the LAN address.
+
+`roles/k8s_control_plane/tasks/coredns.yml` keeps a marked block in the
+kubeadm-owned `coredns` ConfigMap, after `errors` in the `.:53` server block:
+
+```text
+rewrite stop {
+    name exact registry.jordanthomas.site nginx-gateway-nginx.gateway.svc.cluster.local
+    answer auto
+}
+```
+
+`answer auto` puts the original name back in the answer, so clients see
+`registry.jordanthomas.site`. Other names under `jordanthomas.site` go to
+upstream DNS as before. To add one, extend
+`k8s_control_plane_coredns_gateway_names` in the task, but only for names the
+gateway serves.
+
+The task replaces the block between its markers on every run, so it is a
+no-op once in place. It stops with an error if the Corefile no longer starts
+with `.:53 {` then `errors`. Like the topology spread, it runs again after
+`kubeadm upgrade apply`. CoreDNS's `reload` plugin picks up the change within
+about a minute, with no restart. Apply it with the same `--tags coredns`
+commands as in "CoreDNS Placement".
+
+To check it from a pod (the answer should be the Service's ClusterIP):
+
+```bash
+kubectl run dnscheck --rm -it --restart=Never --image=busybox:1.37 -- nslookup registry.jordanthomas.site
+```
+
 ## Kubelet Resource Reservations
 
 The control plane global-OOM'd and the kernel killed `cilium-operator`:
