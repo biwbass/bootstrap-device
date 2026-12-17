@@ -1013,11 +1013,11 @@ template, so CoreDNS rolls once, one replica at a time.
 To apply it on its own, check first, then run:
 
 ```bash
-ansible-playbook main.yml --limit control_plane --tags coredns --check --diff
+ansible-playbook -i inventory/hosts.yml main.yml --limit control_plane --tags coredns --check --diff
 ```
 
 ```bash
-ansible-playbook main.yml --limit control_plane --tags coredns
+ansible-playbook -i inventory/hosts.yml main.yml --limit control_plane --tags coredns
 ```
 
 ## CoreDNS Registry Rewrite
