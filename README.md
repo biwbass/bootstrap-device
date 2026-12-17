@@ -987,6 +987,39 @@ restart.
 
 A soft taint moves nothing that is already running.
 
+## CoreDNS Placement
+
+Every pod resolves names through the two CoreDNS replicas, so they must not
+share a node. kubeadm gives them only a *preferred* anti-affinity, which the
+scheduler ignores when one node is the better fit. With gpio cordoned, both
+replicas moved to `ml`, and when `ml` overloaded, DNS failed for the whole
+cluster (bootstrap-device#114).
+
+`roles/k8s_control_plane/tasks/coredns.yml` adds a topology spread:
+`maxSkew: 1` across `kubernetes.io/hostname`, with `DoNotSchedule` and
+`nodeTaintsPolicy: Honor`. `maxSkew` limits the difference in replica
+count between eligible nodes, so while two or more are eligible, each gets
+one replica. The GPU worker doesn't count, because its taint isn't
+tolerated, and neither do cordoned nodes. The control plane does count,
+because its taint is soft. So with one worker cordoned, the replicas run on
+the other worker and the control plane. Only if a single eligible node is
+left do both replicas run on it.
+
+kubeadm owns the Deployment, and `kubeadm upgrade apply` re-renders it
+without the spread. The task runs from `main.yml` and again in the Verify
+play of `playbooks/kubernetes-upgrade.yml`. Applying it changes the pod
+template, so CoreDNS rolls once, one replica at a time.
+
+To apply it on its own, check first, then run:
+
+```bash
+ansible-playbook main.yml --limit control_plane --tags coredns --check --diff
+```
+
+```bash
+ansible-playbook main.yml --limit control_plane --tags coredns
+```
+
 ## Kubelet Resource Reservations
 
 The control plane global-OOM'd and the kernel killed `cilium-operator`:

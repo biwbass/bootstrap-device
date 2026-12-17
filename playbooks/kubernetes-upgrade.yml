@@ -409,6 +409,13 @@
     - name: Re-assert control-plane metrics exposure
       ansible.builtin.import_tasks: tasks/control-plane-metrics-endpoints.yml
 
+    # `kubeadm upgrade apply` also re-renders the CoreDNS Deployment, which
+    # drops its topology spread. Put it back before waiting on the rollout.
+    - name: Re-assert the CoreDNS topology spread
+      ansible.builtin.include_role:
+        name: k8s_control_plane
+        tasks_from: coredns
+
     - name: Wait for kube-system workloads to roll out
       become: true
       become_method: ansible.builtin.sudo
