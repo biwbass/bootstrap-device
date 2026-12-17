@@ -15,6 +15,7 @@ This project bootstraps a kubeadm-based Kubernetes cluster across a control-plan
 - **Development Tools**: Git and other essential development packages
 - **Oh-My-ZSH**: Popular ZSH shell framework for enhanced terminal experience (control plane + workers)
 - **Machine Learning**: Additional ML-related tooling and setup for designated worker(s)
+- **CI Disk**: a separate NVMe drive on gpio for CI scratch space, so Docker-in-Docker jobs stay off the USB SSD — see [CI Disk](#ci-disk)
 - **MLX Inference Host**: `mlx-openai-server` on an Apple-Silicon Mac (`pi.dev`), run as a launchd daemon and serving an OpenAI-compatible API to the cluster — see [MLX Inference Host](#mlx-inference-host-pidev)
 
 ## Prerequisites
@@ -416,6 +417,50 @@ The node labels drive Longhorn's `createDefaultDiskLabeledNodes` setting. Nodes
 that should not hold data are labelled `false` rather than left unlabelled —
 both behave the same today, but the explicit value makes the intent legible to
 whoever later wonders why the control plane has no disk.
+
+## CI Disk
+
+The org's GitHub Actions runners (homelab-infra `apps/arc-runners-org`) run
+Docker-in-Docker jobs that pull images and write build output. On the Pis that
+all landed on the same USB-attached SSD as root, container images and Longhorn
+replicas, and queued it (`NodeDiskIOSaturation` on gpio, 2026-12-12). gpio now
+has an NVMe drive on its PCIe slot for CI alone, and
+`playbooks/ci-disk.yml` (also in `main.yml`'s chain) prepares it:
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/ci-disk.yml --limit pi5-gpio
+```
+
+- Runs on workers that set `ci_disk_device` in `inventory/host_vars/`, today
+  only `pi5-gpio` (`/dev/nvme0n1`).
+- Formats the drive ext4 (label `ci`) **only if it has no filesystem**, and
+  mounts it at `/var/lib/ci` with `nofail`, so a dead drive does not stop the
+  Pi booting.
+- Writes `/var/lib/ci/.ci-disk` onto the mounted drive. homelab-infra's
+  `ci-local` provisioner checks for that file before creating a runner
+  volume, so if the drive is missing or unmounted, runner pods wait in
+  `Pending` instead of writing to the root SSD.
+- Adds `dtparam=pciex1` to `/boot/firmware/config.txt`. The Pi 5 only powers
+  its PCIe connector by itself for a HAT+ with an EEPROM, and the GeeekPi N04
+  has none. It's read at boot, and the play never reboots.
+- If the drive is not fitted yet, it says so and changes nothing else.
+
+Fitting the drive, in order:
+
+1. Run the playbook once (`--check --diff` first). It adds the PCIe line.
+2. `kubectl drain gpio.k8s.internal --ignore-daemonsets --delete-emptydir-data`,
+   then `sudo poweroff` on gpio and unplug it.
+3. Fit the N04 and the drive, plug in, and let it boot.
+4. On gpio, `lspci` lists a "Non-Volatile memory controller" and `lsblk`
+   shows `nvme0n1`.
+5. Run the playbook again. It formats and mounts the drive and writes the
+   marker. A third run reports `changed=0`.
+6. `kubectl uncordon gpio.k8s.internal`.
+
+Before relying on a new drive, check it is healthy on the Pi 5's PCIe link:
+`lspci` lists a "Non-Volatile memory controller", `lsblk` shows `nvme0n1`, and
+after writing and reading back a few GB, `dmesg` shows no `nvme`, `pcie` or
+`AER` errors.
 
 ## GPU Worker
 

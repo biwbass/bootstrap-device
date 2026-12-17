@@ -1,0 +1,122 @@
+# A disk of its own for CI scratch space (README, "CI Disk").
+#
+#   ansible-playbook -i inventory/hosts.yml playbooks/ci-disk.yml
+#
+# The Pi workers keep root, container images and Longhorn replicas on one
+# USB-attached SSD each. The org runners' dind jobs pull images and write
+# build output onto that same disk and queue it (NodeDiskIOSaturation,
+# 2026-12-12). This mounts a separate NVMe drive at ci_disk_mount, and
+# homelab-infra's `ci-local` StorageClass hands each runner pod a directory
+# on it for its _work directory and dind's /var/lib/docker.
+#
+# Runs on any worker that sets ci_disk_device in its host_vars (today only
+# pi5-gpio). Before the drive is fitted it only turns on the PCIe connector
+# (config.txt, read at the next boot) and prints a message, so it is safe to
+# run first and again once the drive is in.
+#
+# The marker file is what keeps CI off the root disk if the drive goes
+# missing: homelab-infra's provisioner refuses to create a ci-local volume
+# unless it can see the marker, and the marker lives on the NVMe filesystem,
+# so an unmounted ci_disk_mount (an empty directory on /) has none.
+- name: Prepare the CI scratch disk
+  hosts: workers
+  vars:
+    ci_disk_mount: /var/lib/ci
+    ci_disk_marker: "{{ ci_disk_mount }}/.ci-disk"
+
+  tasks:
+    # The Pi 5 powers its PCIe connector only for a HAT+ that announces
+    # itself through an EEPROM. The GeeekPi N04 has none, so without this
+    # line the drive never shows up. Harmless with nothing fitted. Left at
+    # the default Gen 2, the speed the Pi 5 is certified for: still several
+    # times the USB SSD's throughput, and Gen 3 is less reliable on some
+    # boards and drives. Takes effect at the next boot, which fitting the
+    # drive needs anyway; this play never reboots a node.
+    - name: Enable the PCIe connector for the CI disk
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.lineinfile:
+        path: /boot/firmware/config.txt
+        regexp: '^dtparam=pciex1$'
+        line: dtparam=pciex1
+        insertafter: EOF
+      when: ci_disk_device | default('') | length > 0
+      notify: Remind about the reboot PCIe needs
+
+    - name: Check for the CI disk
+      ansible.builtin.stat:
+        path: "{{ ci_disk_device }}"
+      register: ci_disk_stat
+      when: ci_disk_device | default('') | length > 0
+
+    - name: Report a missing CI disk
+      ansible.builtin.debug:
+        msg: >-
+          {{ ci_disk_device }} does not exist, so {{ ci_disk_mount }} is not
+          mounted and ci-local volumes cannot be created on this node. Fit the
+          drive, check `lsblk` shows it, and run this again.
+      when:
+        - ci_disk_device | default('') | length > 0
+        - not ci_disk_stat.stat.exists
+
+    - name: Prepare and mount the CI disk
+      when:
+        - ci_disk_device | default('') | length > 0
+        - ci_disk_stat.stat.exists
+      block:
+        # Without force, community.general.filesystem never reformats a
+        # device that already has a filesystem, so a second run keeps its
+        # contents. A drive that arrives with a filesystem on it is left
+        # alone; wipe it by hand (wipefs -a) if it should be reformatted.
+        - name: Create an ext4 filesystem on the CI disk
+          become: true
+          become_method: ansible.builtin.sudo
+          community.general.filesystem:
+            dev: "{{ ci_disk_device }}"
+            fstype: ext4
+            opts: -L ci
+
+        # nofail: if the drive dies or comes loose, the Pi still boots and
+        # joins. CI then stops (no ci-local volumes, see the marker above)
+        # instead of the node dropping to an emergency shell.
+        - name: Mount the CI disk
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.posix.mount:
+            path: "{{ ci_disk_mount }}"
+            src: "{{ ci_disk_device }}"
+            fstype: ext4
+            opts: defaults,nofail,noatime
+            state: mounted
+
+        - name: Set the CI disk directory permissions
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.file:
+            path: "{{ ci_disk_mount }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        # Written after the mount task, so it lands on the NVMe filesystem.
+        - name: Mark the CI disk as mounted
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.copy:
+            dest: "{{ ci_disk_marker }}"
+            content: |
+              This directory is the CI scratch disk, mounted by
+              bootstrap-device playbooks/ci-disk.yml. homelab-infra's ci-local
+              provisioner checks for this file before creating a volume.
+            owner: root
+            group: root
+            mode: "0644"
+
+  handlers:
+    - name: Remind about the reboot PCIe needs
+      ansible.builtin.debug:
+        msg: >-
+          dtparam=pciex1 was added to /boot/firmware/config.txt and takes
+          effect at the next boot. Drain the node, power it off, fit the
+          drive, boot it and run this playbook again (README, "CI Disk").
