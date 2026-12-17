@@ -1,4 +1,10 @@
 ---
+# NVMe drive on the PCIe slot (GeeekPi N04), for CI scratch space
+# (playbooks/ci-disk.yml, README "CI Disk"). It is the only NVMe device on
+# this Pi, so nvme0n1 is unambiguous. Once the drive is fitted, prefer its
+# /dev/disk/by-id/nvme-... path, which names the drive itself.
+ci_disk_device: /dev/nvme0n1
+
 # containerd 2.x from Docker's containerd.io, for Kubernetes user namespaces
 # (hostUsers: false). See "containerd source per distribution" in the README
 # and biwbass/bootstrap-device#106. Drain the node before the first run with

@@ -231,4 +231,4 @@
       argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d.
       One thing is NOT done here, on purpose: Dex SSO login — run
       playbooks/argocd-dex-sso.yml once Dex is up via GitOps and the shared
-      client secret is generated/sealed.
+      client secret is in OpenBao.
