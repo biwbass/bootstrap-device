@@ -1306,14 +1306,15 @@ Each node runs its distribution's `containerd` package, except where
 | control plane (Ubuntu 26.04) | Ubuntu `containerd` | 2.2.2 |
 | `gpu-worker` (Ubuntu 24.04) | Ubuntu `containerd` | 2.2.1 |
 | `pi5-gpio` (Debian trixie) | Docker `containerd.io` | `containerd_package_version` (2.4.x) |
-| `pi5-ml` (Debian trixie) | Debian `containerd` | 1.7.24 |
+| `pi5-ml` (Debian trixie) | Docker `containerd.io` | `containerd_package_version` (2.4.x) |
 
 The reason is **Kubernetes user namespaces** (`hostUsers: false`), which
 Debian's containerd 1.7 cannot run. They let the privileged dind workloads on
-gpio map their root to an unprivileged host UID (biwbass/bootstrap-device#106).
-ml has no untrusted pods and stays on 1.7 for now.
+the Pis map their root to an unprivileged host UID
+(biwbass/bootstrap-device#106). Both Pis take containerd.io, so the CI runners
+can use either one rather than being pinned to gpio.
 
-The gap between 2.4.x on gpio and 2.2.x on the Ubuntu nodes doesn't matter to
+The gap between 2.4.x on the Pis and 2.2.x on the Ubuntu nodes doesn't matter to
 Kubernetes. Expect it, and don't "fix" it by moving the Ubuntu nodes.
 
 - **Pins** are in `inventory/group_vars/all.yml`: `containerd_package_version`
@@ -1447,12 +1448,13 @@ proxies.
 
 ### Two containerd majors
 
-The nodes do not agree, and the role handles both:
+Every node runs 2.x once ml is switched, but the role still handles 1.7, for
+a Pi rolled back to Debian's package:
 
 | Node | containerd | Registry stanza |
 |---|---|---|
-| control plane, `gpu-worker`, `pi5-gpio` | 2.x | `plugins.'io.containerd.cri.v1.images'.registry` |
-| `pi5-ml` (Debian trixie) | 1.7.24 | `plugins."io.containerd.grpc.v1.cri".registry` |
+| every node | 2.x | `plugins.'io.containerd.cri.v1.images'.registry` |
+| a Pi rolled back to Debian's `containerd` | 1.7.24 | `plugins."io.containerd.grpc.v1.cri".registry` |
 
 See [containerd source per distribution](#containerd-source-per-distribution)
 for which package each node runs.

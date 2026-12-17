@@ -2,3 +2,11 @@
 # Informational only — the actual node label is applied out-of-band via kubectl,
 # e.g. kubectl label node pi5-ml workload-type=ml
 workload_type: ml
+
+# containerd 2.x from Docker's containerd.io, for Kubernetes user namespaces
+# (hostUsers: false), so the CI runners can use this Pi as well as gpio. See
+# "containerd source per distribution" in the README and
+# biwbass/bootstrap-device#106. Drain the node before the first run with this
+# set: it restarts containerd. The Hailo stack doesn't depend on containerd
+# (hailo-detect reaches HailoRT through a host socket).
+k8s_common_containerd_from_docker: true
