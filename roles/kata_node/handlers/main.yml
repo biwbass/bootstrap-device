@@ -1,0 +1,9 @@
+---
+# Restarting containerd leaves running containers alone (the shims keep
+# them), as it does when k8s_common restarts it.
+- name: Restart containerd for the Kata runtime
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: containerd
+    state: restarted

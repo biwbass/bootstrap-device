@@ -1,0 +1,192 @@
+---
+# Kata Containers from the pinned kata-static release: QEMU, the runtime-rs
+# shim, and Kata's guest kernel and image, all under /opt/kata. Runs after
+# k8s_common (containerd 2.x) and k8s_worker (the Node is registered).
+# README "Kata Containers"; biwbass/bootstrap-device#123.
+
+- name: Assert this is an arm64 host with KVM
+  ansible.builtin.assert:
+    that:
+      - ansible_architecture == 'aarch64'
+    fail_msg: kata_node installs the arm64 kata-static release only.
+    quiet: true
+
+- name: Check for /dev/kvm
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: kata_node_kvm
+
+- name: Assert /dev/kvm exists
+  ansible.builtin.assert:
+    that:
+      - kata_node_kvm.stat.exists and kata_node_kvm.stat.ischr
+    fail_msg: Kata needs KVM, and /dev/kvm is missing on this host.
+    quiet: true
+
+- name: Install zstd, for the release tarball
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    name: zstd
+    state: present
+
+# One marker per version: present means this version is fully unpacked, so a
+# rerun downloads nothing, and a version bump reinstalls.
+- name: Check which Kata version is installed
+  ansible.builtin.stat:
+    path: "{{ kata_node_dir }}/.version-{{ kata_version }}"
+  register: kata_node_marker
+
+# A version bump replaces /opt/kata whole, so files the new release dropped
+# don't linger. Pods running in Kata VMs need the old files: drain the node
+# first (README "Kata Containers").
+- name: Install the kata-static release
+  when: not kata_node_marker.stat.exists
+  become: true
+  become_method: ansible.builtin.sudo
+  block:
+    - name: Download the kata-static release
+      ansible.builtin.get_url:
+        url: "https://github.com/kata-containers/kata-containers/releases/download/{{ kata_version }}/kata-static-{{ kata_version }}-arm64.tar.zst"
+        dest: "/var/cache/kata-static-{{ kata_version }}-arm64.tar.zst"
+        checksum: "sha256:{{ kata_static_arm64_sha256 }}"
+        mode: "0644"
+      register: kata_node_download
+      until: kata_node_download is succeeded
+      retries: 3
+      delay: 15
+
+    - name: Remove the previous Kata install
+      ansible.builtin.file:
+        path: "{{ kata_node_dir }}"
+        state: absent
+
+    # tar, not unarchive: unarchive compares every file in a tree this size
+    # to decide on changes, and the version marker already makes this run
+    # once per version.
+    - name: Unpack the kata-static release  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: tar --zstd -xf /var/cache/kata-static-{{ kata_version }}-arm64.tar.zst -C /
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Mark this version as installed
+      ansible.builtin.file:
+        path: "{{ kata_node_dir }}/.version-{{ kata_version }}"
+        state: touch
+        mode: "0644"
+        modification_time: preserve
+        access_time: preserve
+      when: not ansible_check_mode
+
+    - name: Remove the downloaded tarball
+      ansible.builtin.file:
+        path: "/var/cache/kata-static-{{ kata_version }}-arm64.tar.zst"
+        state: absent
+
+- name: Ensure Kata's config.d directory exists
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: "{{ kata_node_config_dir }}/config.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: not (ansible_check_mode and not kata_node_marker.stat.exists)
+
+- name: Write the homelab overrides for Kata's QEMU config
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.template:
+    src: 50-homelab.toml.j2
+    dest: "{{ kata_node_config_dir }}/config.d/50-homelab.toml"
+    owner: root
+    group: root
+    mode: "0644"
+  when: not (ansible_check_mode and not kata_node_marker.stat.exists)
+
+# The drop-in only takes effect if config.toml imports it. containerd 2.x's
+# `containerd config default` already emits that line, and k8s_common never
+# edits it, so this asserts instead of editing a file this role does not own.
+- name: Read containerd's main config
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.slurp:
+    src: /etc/containerd/config.toml
+  register: kata_node_containerd_config
+
+- name: Assert containerd imports the conf.d drop-ins
+  ansible.builtin.assert:
+    that:
+      - >-
+        (kata_node_containerd_config.content | b64decode)
+        is search("(?m)^imports\s*=\s*\[[^\]]*['\"]/etc/containerd/conf\.d/\*\.toml['\"]")
+    fail_msg: >-
+      /etc/containerd/config.toml has no imports entry for
+      /etc/containerd/conf.d/*.toml, so the Kata runtime drop-in would be
+      ignored. Fix it in roles/k8s_common/tasks/containerd.yml (which owns that
+      file), not by hand.
+    quiet: true
+
+- name: Ensure the containerd drop-in directory exists
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/containerd/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Add the Kata runtime to containerd as a drop-in
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.template:
+    src: 50-kata.toml.j2
+    dest: /etc/containerd/conf.d/50-kata.toml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart containerd for the Kata runtime
+
+- name: Apply the containerd change before checking it
+  ansible.builtin.meta: flush_handlers
+
+# Proves containerd merged the drop-in, rather than trusting the file is
+# there: a drop-in that fails to parse or merge is ignored with only a log
+# line.
+- name: Read containerd's merged configuration
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: containerd config dump
+  register: kata_node_containerd_dump
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert containerd has the kata runtime
+  ansible.builtin.assert:
+    that:
+      - kata_node_containerd_dump.stdout is search("runtimes\.kata\.options\]")
+      - kata_node_containerd_dump.stdout is search("containerd-shim-kata-v2")
+    fail_msg: >-
+      containerd's merged config has no kata runtime. Check
+      `journalctl -u containerd` for an error about
+      /etc/containerd/conf.d/50-kata.toml.
+    quiet: true
+  when: not ansible_check_mode
+
+# The kata RuntimeClass (homelab-infra) selects nodes by this label, so a Kata
+# pod can't land on a node without Kata. Set through the API from the control
+# plane, as roles/gpu_node does for its label.
+- name: Label the node homelab/kata=true
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} homelab/kata=true --overwrite
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  register: kata_node_label
+  # kubectl prints "node/<name> not labeled" when the label is already set.
+  changed_when: "'not labeled' not in kata_node_label.stdout"
+  when: not ansible_check_mode

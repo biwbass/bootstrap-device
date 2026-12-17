@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+#
+# Merged over Kata's shipped configuration-qemu-runtime-rs.toml, which stays
+# as the release ships it, so a version bump replaces it cleanly.
+
+[hypervisor.qemu]
+# Pod annotations can't change VM parameters: a workload must not be able to
+# ask for a bigger VM, another kernel or other devices.
+enable_annotations = []
+default_memory = {{ kata_node_default_memory_mb }}
