@@ -177,6 +177,7 @@
         owner: root
         group: root
         mode: "0644"
+      register: etcd_snapshot_hook_unit
       notify:
         - Reload systemd
         - Restart the shutdown hook
@@ -216,7 +217,10 @@
         enabled: true
         state: started
 
+    # On a first install in check mode the unit file was never written, so
+    # systemd has nothing to enable yet.
     - name: Enable and start the shutdown hook
+      when: not (ansible_check_mode and etcd_snapshot_hook_unit is changed)
       become: true
       become_method: ansible.builtin.sudo
       ansible.builtin.systemd_service:
@@ -369,6 +373,8 @@
     # Picks up a changed script or unit. A restart only drops and retakes the
     # delay lock; it does not run a snapshot.
     - name: Restart the shutdown hook
+      # Check mode restarts nothing, and on a first install the unit isn't there.
+      when: not ansible_check_mode
       become: true
       become_method: ansible.builtin.sudo
       ansible.builtin.systemd_service:
