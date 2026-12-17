@@ -95,26 +95,6 @@ tar czf "$PKI_ARCHIVE" -C /etc/kubernetes pki 2>/dev/null \
   && log "packaged control-plane PKI ($(du -h "$PKI_ARCHIVE" | cut -f1))" \
   || { rm -f "$PKI_ARCHIVE"; PKI_ARCHIVE=""; log "WARNING: could not package /etc/kubernetes/pki"; }
 
-# The Sealed Secrets controller key. Losing it makes every SealedSecret in git
-# permanently undecryptable. It is technically inside the etcd snapshot already
-# -- it is a Secret in kube-system -- but recovering it that way means restoring
-# etcd first and having the at-rest encryption key to hand. A direct copy turns
-# a three-step recovery into a one-step one.
-#
-# Best effort on purpose: this is the only part of the script that needs a
-# working apiserver, and a snapshot taken while the API is down is exactly the
-# snapshot worth keeping. A failure here must never fail the run.
-SS_ARCHIVE="${STAGE_DIR}/sealed-secrets-keys-${TS}.yaml"
-if kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get secret \
-     -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > "$SS_ARCHIVE" 2>/dev/null \
-   && grep -q "tls.key" "$SS_ARCHIVE"; then
-  chmod 600 "$SS_ARCHIVE"
-  log "exported sealed-secrets controller key(s)"
-else
-  rm -f "$SS_ARCHIVE"; SS_ARCHIVE=""
-  log "WARNING: could not export sealed-secrets keys (apiserver down?) -- continuing"
-fi
-
 gzip -f "${STAGE_DIR}/${NAME}"
 ARCHIVE="${STAGE_DIR}/${NAME}.gz"
 log "staged $(du -h "$ARCHIVE" | cut -f1) at ${ARCHIVE}"
@@ -159,11 +139,10 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
   ship "$ARCHIVE" \
     || die "copy to ${DEST} failed -- snapshot is staged locally but NOT off-host"
 
-  # The companions are shipped best-effort: a snapshot that reached the far end
+  # The PKI is shipped best-effort: a snapshot that reached the far end
   # is worth keeping even if the PKI copy failed, and dying here would leave the
   # export holding a snapshot while the run reports failure.
   [ -n "$PKI_ARCHIVE" ] && { ship "$PKI_ARCHIVE" && log "shipped PKI" || log "WARNING: PKI copy failed"; }
-  [ -n "$SS_ARCHIVE" ]  && { ship "$SS_ARCHIVE"  && log "shipped sealed-secrets keys" || log "WARNING: sealed-secrets copy failed"; }
 
   # Verify it is actually there and the right size, rather than trusting that
   # cp returned 0 against a mount that silently went read-only.
@@ -175,11 +154,16 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
   # Prune the off-host copies too, or the export grows without bound -- which is
   # how backup targets quietly fill up and start failing.
   # shellcheck disable=SC2012
-  for pat in 'etcd-*.db.gz' 'pki-*.tar.gz' 'sealed-secrets-keys-*.yaml'; do
+  for pat in 'etcd-*.db.gz' 'pki-*.tar.gz'; do
     # shellcheck disable=SC2012
     ls -1t "${DEST}"/$pat 2>/dev/null | tail -n +$((KEEP_REMOTE + 1)) | xargs -r rm -f \
       || log "WARNING: remote prune of $pat failed (the copy itself succeeded)"
   done
+  # Older runs also exported the Sealed Secrets controller key. The controller
+  # is gone (homelab-infra#298), and the count-based prune above would keep the
+  # last copies forever, so remove them outright. Drop this once the export
+  # has none left.
+  rm -f "${DEST}"/sealed-secrets-keys-*.yaml
 
   REMOTE_COUNT=$(ls -1 "${DEST}"/etcd-*.db.gz 2>/dev/null | wc -l)
   nfs_cleanup
@@ -202,8 +186,10 @@ fi
 
 # Local staging is a staging area, not the backup. Keep few.
 # shellcheck disable=SC2012
-for pat in 'etcd-*.db.gz' 'pki-*.tar.gz' 'sealed-secrets-keys-*.yaml'; do
+for pat in 'etcd-*.db.gz' 'pki-*.tar.gz'; do
   # shellcheck disable=SC2012
   ls -1t "${STAGE_DIR}"/$pat 2>/dev/null | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm -f
 done
+# See the matching line in the remote branch above.
+rm -f "${STAGE_DIR}"/sealed-secrets-keys-*.yaml
 log "done"
