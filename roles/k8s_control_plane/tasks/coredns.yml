@@ -2,8 +2,8 @@
 # At most one CoreDNS replica per node. kubeadm's Deployment has only a
 # *preferred* anti-affinity, so when a worker is cordoned both replicas can
 # land on the other one, and if that node overloads, DNS fails for the whole
-# cluster. With this spread, a replica that has no free node to go to waits
-# in Pending instead. See README "CoreDNS Placement".
+# cluster. With this spread, they run on separate nodes whenever two or more
+# are eligible. See README "CoreDNS Placement".
 #
 # kubeadm owns the Deployment and `kubeadm upgrade apply` re-renders it, so
 # this runs from the role and again in the Verify play of

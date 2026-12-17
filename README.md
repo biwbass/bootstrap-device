@@ -997,13 +997,13 @@ cluster (bootstrap-device#114).
 
 `roles/k8s_control_plane/tasks/coredns.yml` adds a topology spread:
 `maxSkew: 1` across `kubernetes.io/hostname`, with `DoNotSchedule` and
-`nodeTaintsPolicy: Honor`. That allows at most one replica per node while
-another eligible node has none. The GPU worker doesn't count, because its
-taint isn't tolerated, and neither do cordoned nodes. The control plane
-does count, because its taint is soft. So with one worker cordoned, the
-replicas run on the other worker and the control plane. Only if no
-eligible node is free does the second replica wait in Pending, rather than
-doubling up.
+`nodeTaintsPolicy: Honor`. `maxSkew` limits the difference in replica
+count between eligible nodes, so while two or more are eligible, each gets
+one replica. The GPU worker doesn't count, because its taint isn't
+tolerated, and neither do cordoned nodes. The control plane does count,
+because its taint is soft. So with one worker cordoned, the replicas run on
+the other worker and the control plane. Only if a single eligible node is
+left do both replicas run on it.
 
 kubeadm owns the Deployment, and `kubeadm upgrade apply` re-renders it
 without the spread. The task runs from `main.yml` and again in the Verify
