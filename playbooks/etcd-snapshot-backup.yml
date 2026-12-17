@@ -256,8 +256,9 @@
             that:
               - "'etcd-snapshot' in etcd_snapshot_inhibitors.stdout"
               - >-
-                (etcd_snapshot_inhibitors.stdout
-                | regex_search('max_delay_usec=([0-9]+)', '\1') | first | int)
+                (etcd_snapshot_inhibitors.stdout_lines
+                | select('match', 'max_delay_usec=') | first
+                | split('=') | last | int)
                 >= (etcd_snapshot_shutdown_timeout | int + 2) * 1000000
             fail_msg: >-
               logind does not list a delay lock from etcd-snapshot, or waits
