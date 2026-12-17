@@ -124,10 +124,10 @@ kubelet_config_dir: /etc/kubernetes/kubelet.conf.d
 # notice.
 node_timezone: Etc/UTC
 
-# Least-privilege remote control of the control plane by the UTM host's lifecycle
-# scripts (playbooks/vm-ctl-access.yml, playbooks/vm-host-lifecycle.yml).
+# Least-privilege remote control of the control plane by the headless runner on
+# the Mac (playbooks/vm-ctl-access.yml, playbooks/vm-runner.yml).
 #
-# The Mac's key logs in as this user, can run ONLY the verbs below (an sshd
+# The runner's key logs in as this user, can run ONLY the verbs below (an sshd
 # forced command), and each verb maps to one fixed root-owned action. It does not
 # get a shell, sudo kubectl, or the admin login.
 vm_ctl_user: vm-ctl
