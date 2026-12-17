@@ -22,7 +22,7 @@ kubernetes_package_version: "1.36.4-1.1"
 kubernetes_version: "v{{ kubernetes_package_version.split('-')[0] }}"
 
 # containerd.io from Docker's apt repo, for hosts with
-# k8s_common_containerd_from_docker set (only pi5-gpio today; see
+# k8s_common_containerd_from_docker set (pi5-gpio and pi5-ml; see
 # "containerd source per distribution" in the README). Every other node runs
 # its distribution's containerd and ignores these.
 #
