@@ -1404,8 +1404,13 @@ What the role does:
   A marker file per version makes reruns do nothing.
 - **Config:** writes `config.d/50-homelab.toml` over Kata's shipped
   `configuration-qemu-runtime-rs.toml`. Pod annotations can't change VM
-  settings, and each VM starts with `kata_node_default_memory_mb` (512),
-  with container memory limits hotplugged on top.
+  settings. A VM is sized to its pod's memory limits
+  (`static_sandbox_resource_mgmt`), and a pod without limits gets
+  `kata_node_default_memory_mb` (512). virtiofsd passes extended attributes
+  (`--xattr`), so file capabilities in images still work in the VM (the
+  rootless dind image's `newuidmap` needs one). emptyDirs are block devices
+  formatted inside the VM (`kata_node_emptydir_mode: block-plain`), not
+  virtio-fs shares, because Docker's overlay storage can't sit on virtio-fs.
 - **containerd:** adds the `kata` runtime in
   `/etc/containerd/conf.d/50-kata.toml` and restarts containerd. Running
   containers keep running. `privileged_without_host_devices` keeps host

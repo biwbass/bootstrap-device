@@ -15,3 +15,9 @@ kata_node_config_dir: "{{ kata_node_dir }}/share/defaults/kata-containers/runtim
 # on top. 512 suits the boot tests; the runner size is set in stage B, once
 # measured.
 kata_node_default_memory_mb: 512
+
+# How Kata hands emptyDir volumes to the VM: "block-plain" (a block device
+# mounted directly in the guest), "block-encrypted", or "shared-fs"
+# (virtio-fs, Kata's default). block-plain because Docker-in-Docker keeps
+# its overlay storage on an emptyDir, and overlay can't use virtio-fs.
+kata_node_emptydir_mode: block-plain
