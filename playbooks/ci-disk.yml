@@ -10,8 +10,9 @@
 # on it for its _work directory and dind's /var/lib/docker.
 #
 # Runs on any worker that sets ci_disk_device in its host_vars (today only
-# pi5-gpio). A host whose drive is not plugged in yet gets a message and no
-# changes, so this is safe to run before the hardware arrives.
+# pi5-gpio). Before the drive is fitted it only turns on the PCIe connector
+# (config.txt, read at the next boot) and prints a message, so it is safe to
+# run first and again once the drive is in.
 #
 # The marker file is what keeps CI off the root disk if the drive goes
 # missing: homelab-infra's provisioner refuses to create a ci-local volume
@@ -24,6 +25,24 @@
     ci_disk_marker: "{{ ci_disk_mount }}/.ci-disk"
 
   tasks:
+    # The Pi 5 powers its PCIe connector only for a HAT+ that announces
+    # itself through an EEPROM. The GeeekPi N04 has none, so without this
+    # line the drive never shows up. Harmless with nothing fitted. Left at
+    # the default Gen 2, the speed the Pi 5 is certified for: still several
+    # times the USB SSD's throughput, and Gen 3 is less reliable on some
+    # boards and drives. Takes effect at the next boot, which fitting the
+    # drive needs anyway; this play never reboots a node.
+    - name: Enable the PCIe connector for the CI disk
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.lineinfile:
+        path: /boot/firmware/config.txt
+        regexp: '^dtparam=pciex1$'
+        line: dtparam=pciex1
+        insertafter: EOF
+      when: ci_disk_device | default('') | length > 0
+      notify: Remind about the reboot PCIe needs
+
     - name: Check for the CI disk
       ansible.builtin.stat:
         path: "{{ ci_disk_device }}"
@@ -93,3 +112,11 @@
             owner: root
             group: root
             mode: "0644"
+
+  handlers:
+    - name: Remind about the reboot PCIe needs
+      ansible.builtin.debug:
+        msg: >-
+          dtparam=pciex1 was added to /boot/firmware/config.txt and takes
+          effect at the next boot. Drain the node, power it off, fit the
+          drive, boot it and run this playbook again (README, "CI Disk").

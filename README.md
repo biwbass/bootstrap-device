@@ -440,7 +440,22 @@ ansible-playbook -i inventory/hosts.yml playbooks/ci-disk.yml --limit pi5-gpio
   `ci-local` provisioner checks for that file before creating a runner
   volume, so if the drive is missing or unmounted, runner pods wait in
   `Pending` instead of writing to the root SSD.
-- If the drive is not fitted yet, it says so and changes nothing.
+- Adds `dtparam=pciex1` to `/boot/firmware/config.txt`. The Pi 5 only powers
+  its PCIe connector by itself for a HAT+ with an EEPROM, and the GeeekPi N04
+  has none. It's read at boot, and the play never reboots.
+- If the drive is not fitted yet, it says so and changes nothing else.
+
+Fitting the drive, in order:
+
+1. Run the playbook once (`--check --diff` first). It adds the PCIe line.
+2. `kubectl drain gpio.k8s.internal --ignore-daemonsets --delete-emptydir-data`,
+   then `sudo poweroff` on gpio and unplug it.
+3. Fit the N04 and the drive, plug in, and let it boot.
+4. On gpio, `lspci` lists a "Non-Volatile memory controller" and `lsblk`
+   shows `nvme0n1`.
+5. Run the playbook again. It formats and mounts the drive and writes the
+   marker. A third run reports `changed=0`.
+6. `kubectl uncordon gpio.k8s.internal`.
 
 Before relying on a new drive, check it is healthy on the Pi 5's PCIe link:
 `lspci` lists a "Non-Volatile memory controller", `lsblk` shows `nvme0n1`, and
