@@ -15,3 +15,13 @@ k8s_common_containerd_from_docker: true
 # ml follows once the boot tests pass. See README "Kata Containers" and
 # biwbass/bootstrap-device#123.
 kata_node_enabled: true
+
+# Untrusted CI: the dind runner scale sets select this label and tolerate the
+# taint, so gpio runs the privileged runner pods and nothing else lands
+# there by accident (biwbass/homelab-infra#293, #296). The taint also
+# repels every pod without a toleration, including DaemonSets: check
+# `kubectl get ds -A` for ones that need `operator: Exists` before applying.
+k8s_worker_node_labels:
+  homelab/untrusted: "true"
+k8s_worker_node_taints:
+  - homelab/untrusted=true:NoSchedule
