@@ -1,12 +1,17 @@
-# Wires ArgoCD's login page to Dex SSO by patching argocd-cm, argocd-secret,
-# and argocd-rbac-cm (installed automatically by the k8s_control_plane role's
-# argocd.yml task) in the argocd namespace. ArgoCD's own config is
-# deliberately kept out of GitOps (see homelab-infra's
-# apps/argocd-httproute/manifests/namespace-argocd-label.yaml) since it can't
-# fully self-manage its own bootstrap resources — patched here instead.
+# Puts the Dex client secret for Argo CD's SSO into argocd-secret, the one
+# piece of Argo CD's SSO wiring that GitOps doesn't own. The rest is in
+# homelab-infra's apps/argocd-config: argocd-cm (url, oidc.config with
+# cliClientID) and argocd-rbac-cm (the group mappings, deny by default).
+# This playbook used to patch those too; it no longer does, because its
+# versions were older and selfHeal reverted them, and in the meantime they
+# dropped cliClientID and set policy.default back to role:readonly.
+#
+# argocd-secret stays here: Argo CD's install and the manual bootstrap also
+# write keys into it, so no GitOps resource can own the whole Secret
+# (homelab-infra's apps/dex/README.md, "ArgoCD SSO").
 #
 # Run this on demand, after Dex is up via GitOps (homelab-infra apps/dex) and
-# the shared client secret is generated/sealed on both sides — it is NOT part
+# the same client secret is in OpenBao for Dex — it is NOT part
 # of main.yml's automatic bootstrap chain, since Dex itself is only deployed
 # once GitOps takes over (applying homelab-infra's root-app.yaml), which
 # happens after this playbook, not before it. The client-secret var lives in
@@ -33,11 +38,9 @@
           argocd_dex_client_secret is unset or still the placeholder. Copy
           inventory/vault/argocd_dex.yml.example to
           inventory/vault/argocd_dex.yml, generate one (openssl rand -hex
-          32), encrypt it with ansible-vault, and seal the SAME value into
-          homelab-infra's
-          apps/dex-config/manifests/oidc-client-secrets-sealedsecret.yaml
-          under ARGOCD_CLIENT_SECRET — see that file's header for the
-          kubeseal command.
+          32), encrypt it with ansible-vault, and put the SAME value in
+          OpenBao at secret/dex/oidc-clients, key ARGOCD_CLIENT_SECRET,
+          which Dex reads (homelab-infra apps/dex-config).
 
     - name: Install the Python Kubernetes client (required by kubernetes.core.k8s)
       become: true
@@ -47,27 +50,6 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
-
-    - name: Patch argocd-cm with the Dex external-OIDC provider config
-      become: true
-      become_method: ansible.builtin.sudo
-      kubernetes.core.k8s:
-        kubeconfig: /etc/kubernetes/admin.conf
-        state: patched
-        merge_type: merge
-        definition:
-          apiVersion: v1
-          kind: ConfigMap
-          metadata:
-            name: argocd-cm
-            namespace: "{{ argocd_namespace }}"
-          data:
-            oidc.config: |
-              name: Dex
-              issuer: {{ argocd_dex_issuer_url }}
-              clientID: {{ argocd_dex_client_id }}
-              clientSecret: $oidc.dex.clientSecret
-              requestedScopes: {{ argocd_dex_requested_scopes | to_json }}
 
     - name: Patch argocd-secret with the Dex OIDC client secret
       become: true
@@ -84,42 +66,3 @@
             namespace: "{{ argocd_namespace }}"
           stringData:
             oidc.dex.clientSecret: "{{ argocd_dex_client_secret }}"
-
-    - name: Patch argocd-cm with ArgoCD's own external URL
-      become: true
-      become_method: ansible.builtin.sudo
-      kubernetes.core.k8s:
-        kubeconfig: /etc/kubernetes/admin.conf
-        state: patched
-        merge_type: merge
-        definition:
-          apiVersion: v1
-          kind: ConfigMap
-          metadata:
-            name: argocd-cm
-            namespace: "{{ argocd_namespace }}"
-          data:
-            url: "{{ argocd_external_url }}"
-
-    # This playbook owns and fully overwrites the policy.csv/policy.default
-    # keys (not additive) — the merge patch only replaces these two keys, so
-    # other argocd-rbac-cm data keys are left alone, but any RBAC rule beyond
-    # the Dex admin group mapping must be added here, not applied out-of-band,
-    # or it'll get clobbered the next time this playbook runs.
-    - name: Patch argocd-rbac-cm with the Dex admin group mapping
-      become: true
-      become_method: ansible.builtin.sudo
-      kubernetes.core.k8s:
-        kubeconfig: /etc/kubernetes/admin.conf
-        state: patched
-        merge_type: merge
-        definition:
-          apiVersion: v1
-          kind: ConfigMap
-          metadata:
-            name: argocd-rbac-cm
-            namespace: "{{ argocd_namespace }}"
-          data:
-            policy.csv: |
-              g, {{ argocd_dex_admin_group }}, role:admin
-            policy.default: role:readonly

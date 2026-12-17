@@ -1,0 +1,61 @@
+---
+# VM 201, the GPU worker. Built from the Ubuntu cloud image when it doesn't
+# exist; otherwise its settings are compared with proxmox_host_gpu_vm_settings
+# and only the ones that differ are set. Disks are never resized or removed.
+#
+# Hardware changes (cores, memory, hostpci) wait for the VM's next start. A
+# change to a cloud-init setting (ipconfig0, nameserver, ciuser, cicustom...)
+# gives the VM a new cloud-init instance ID, so its next boot re-runs
+# first-boot modules and makes new SSH host keys. The play only does that when
+# a setting really differs.
+
+# Byte for byte what the live VM was built with, with no managed-by header:
+# Proxmox may fold vendor data into the VM's cloud-init instance ID, and a new
+# ID makes the VM re-run first boot and make new SSH host keys at its next
+# start. It doesn't set prefer_fqdn_over_hostname, so a new VM needs the FQDN
+# fix by hand (vm_create.yml says how).
+- name: Install the cloud-init vendor snippet
+  ansible.builtin.copy:
+    src: base-vendor.cloud-config
+    dest: /var/lib/vz/snippets/base-vendor.yaml
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Look for VM 201
+  ansible.builtin.command: qm status {{ proxmox_host_gpu_vmid }}
+  register: proxmox_host_vm_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# The VM's address is its DNS name as the host resolves it, so no address is
+# stored in this repo. The prefix and gateway are the host's own: the VM sits
+# on the same bridge and subnet.
+- name: Resolve the VM's address
+  ansible.builtin.command: getent ahostsv4 {{ proxmox_host_gpu_vm_name }}
+  register: proxmox_host_vm_dns
+  changed_when: false
+  check_mode: false
+
+- name: Work out VM 201's settings
+  vars:
+    proxmox_host_mgmt_ipv4: >-
+      {{ ansible_facts[(proxmox_host_bridges | selectattr('management') | first).name].ipv4 }}
+    proxmox_host_vm_ip: "{{ proxmox_host_vm_dns.stdout_lines[0].split()[0] }}"
+  ansible.builtin.set_fact:
+    proxmox_host_vm_desired: >-
+      {{ proxmox_host_gpu_vm_settings
+         | combine({'ipconfig0': 'ip=' ~ proxmox_host_vm_ip ~ '/' ~ proxmox_host_mgmt_ipv4.prefix
+                                 ~ ',gw=' ~ ansible_facts.default_ipv4.gateway,
+                    'nameserver': proxmox_host_gpu_vm_nameserver})
+         | combine(dict(range(proxmox_host_gpu_pci | length) | map('regex_replace', '^', 'hostpci')
+                        | zip(proxmox_host_gpu_pci | map('regex_replace', '$', ',pcie=1')))) }}
+
+- name: Build VM 201
+  ansible.builtin.include_tasks: vm_create.yml
+  when: proxmox_host_vm_status.rc != 0
+
+- name: Enforce VM 201's settings
+  ansible.builtin.include_tasks: vm_settings.yml
+  when: proxmox_host_vm_status.rc == 0

@@ -1,0 +1,58 @@
+---
+# vfio.conf and /etc/modules are read from the initramfs, so vfio-pci claims
+# the cards before any other driver. Takes effect at the next reboot.
+- name: Rebuild the initramfs
+  ansible.builtin.command: update-initramfs -u -k all
+  changed_when: true
+  notify: Remind about the reboot
+
+- name: Update GRUB
+  ansible.builtin.command: update-grub
+  changed_when: true
+  notify: Remind about the reboot
+
+# Never reboots by itself: that takes VM 201, and with it the GPU node, down.
+- name: Remind about the reboot
+  ansible.builtin.debug:
+    msg: >-
+      The vfio binding or the kernel command line changed. It takes effect at
+      the host's next reboot. Put the GPU node on hold first
+      (power.homelab.internal/hold=awake, or let gpu-power put it to sleep),
+      then reboot {{ inventory_hostname }} and run this playbook again to
+      check the binding.
+
+# ifupdown2 applies only what differs. The management address is copied
+# from the running host, so this doesn't move it.
+- name: Reload the network
+  ansible.builtin.command: ifreload -a
+  changed_when: true
+  when: proxmox_host_network_apply | bool
+
+- name: Reload sshd
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: reloaded
+
+- name: Remind about VM 201's next start
+  ansible.builtin.debug:
+    msg: >-
+      VM {{ proxmox_host_gpu_vmid }}'s settings changed. Hardware changes
+      (cores, memory, hostpci) take effect at its next start: let gpu-power
+      put it to sleep and wake it, or stop and start it by hand.
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart the GPU temperature poller
+  ansible.builtin.systemd_service:
+    name: vm-gpu-temp-poller.service
+    state: restarted
+
+# A restart keeps the fan measurements in fan2go's db; only a first start
+# measures. While it restarts the fans are on the BIOS curve for a moment.
+- name: Restart fan2go
+  ansible.builtin.systemd_service:
+    name: fan2go.service
+    state: restarted
+  when: proxmox_host_fan2go_enabled | bool

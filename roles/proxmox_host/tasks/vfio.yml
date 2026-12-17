@@ -1,0 +1,58 @@
+---
+# README "GPU passthrough and driver". None of this takes effect until the
+# host reboots: the handlers rebuild the initramfs and grub.cfg, and the play
+# ends with a reminder. It never reboots the host itself, since that also
+# takes VM 201 down.
+- name: Bind the GPUs to vfio-pci at boot
+  ansible.builtin.template:
+    src: vfio.conf.j2
+    dest: /etc/modprobe.d/vfio.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: proxmox_host_vfio_conf
+  notify: Rebuild the initramfs
+
+- name: Load the vfio modules at boot
+  ansible.builtin.lineinfile:
+    path: /etc/modules
+    line: "{{ item }}"
+    regexp: "^\\s*{{ item }}\\s*$"
+  loop: "{{ proxmox_host_vfio_modules }}"
+  register: proxmox_host_vfio_modules_load
+  notify: Rebuild the initramfs
+
+- name: Set the kernel command line for passthrough
+  ansible.builtin.lineinfile:
+    path: /etc/default/grub
+    regexp: "^GRUB_CMDLINE_LINUX_DEFAULT="
+    line: 'GRUB_CMDLINE_LINUX_DEFAULT="{{ proxmox_host_grub_cmdline }}"'
+  register: proxmox_host_grub
+  notify: Update GRUB
+
+# Read-only. Skipped when the binding just changed, since that needs a reboot.
+- name: Read which driver holds each NVIDIA function
+  ansible.builtin.command: "lspci -nnk -d 10de:"
+  register: proxmox_host_lspci
+  changed_when: false
+  check_mode: false
+
+- name: Check every NVIDIA function is bound to vfio-pci
+  vars:
+    proxmox_host_nvidia_functions: >-
+      {{ proxmox_host_lspci.stdout | regex_findall('(?m)^[0-9a-f]{2,4}:[0-9a-f.:]+ ') | length }}
+    proxmox_host_vfio_bound: >-
+      {{ proxmox_host_lspci.stdout | regex_findall('Kernel driver in use: vfio-pci') | length }}
+  ansible.builtin.assert:
+    that:
+      - proxmox_host_nvidia_functions | int == (proxmox_host_gpu_count | int) * 2
+      - proxmox_host_vfio_bound | int == proxmox_host_nvidia_functions | int
+    fail_msg: >-
+      Expected {{ proxmox_host_gpu_count }} GPUs (two functions each), all on
+      vfio-pci. lspci shows {{ proxmox_host_nvidia_functions }} NVIDIA
+      functions, {{ proxmox_host_vfio_bound }} on vfio-pci:
+      {{ proxmox_host_lspci.stdout }}
+    quiet: true
+  when: not (proxmox_host_vfio_conf.changed
+              or proxmox_host_vfio_modules_load.changed
+              or proxmox_host_grub.changed)

@@ -50,23 +50,10 @@ argocd_github_app_openbao_path: argocd/github-app
 # raw.githubusercontent.com, so the bootstrap does not depend on the
 # repository being public either.
 
-# ArgoCD / Dex SSO (see playbooks/argocd-dex-sso.yml).
-# Must match the redirect URI and issuer registered in homelab-infra's
-# apps/dex/values.yaml staticClients entry for the "argocd" client.
+# ArgoCD / Dex SSO (see playbooks/argocd-dex-sso.yml). The URL, issuer,
+# client id, scopes and group mappings are in homelab-infra's
+# apps/argocd-config, not here.
 argocd_namespace: argocd
-argocd_external_url: "https://argocd.jordanthomas.site"
-argocd_dex_issuer_url: "https://dex.jordanthomas.site"
-argocd_dex_client_id: "argocd"
-argocd_dex_requested_scopes:
-  - openid
-  - profile
-  - email
-  - groups
-
-# Group Dex's LDAP connector maps admins into (see homelab-infra's
-# apps/dex/values.yaml groupSearch config) — mapped to ArgoCD's built-in
-# admin role in playbooks/argocd-dex-sso.yml.
-argocd_dex_admin_group: kube-admins
 
 # kube-apiserver OIDC (see playbooks/apiserver-oidc.yml). Lets the apiserver
 # accept Dex-issued tokens, which Headlamp forwards per user. The client id must
@@ -138,6 +125,12 @@ nas_backup_app_dirs:
   # homelab-infra apps/n8n/manifests/backup.yaml: nightly pg_dump, as the
   # postgres:alpine image's user.
   - name: n8n
+    owner: 70
+    group: 70
+    mode: "0700"
+  # homelab-infra apps/authentik/manifests/backup.yaml: nightly pg_dump of
+  # Authentik's users and groups, as the same image's user.
+  - name: authentik
     owner: 70
     group: 70
     mode: "0700"

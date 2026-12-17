@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Bridges, ports and Wake-on-LAN. The management address and gateway are the
+# host's own, read when Ansible wrote this file. bootstrap-device README,
+# "Proxmox host".
+
+auto lo
+iface lo inet loopback
+{% for b in proxmox_host_bridges %}
+
+iface {{ b.port }} inet manual
+{% if b.port in proxmox_host_wol_ports %}
+	post-up /usr/sbin/ethtool -s {{ b.port }} wol g
+{% endif %}
+
+auto {{ b.name }}
+{% if b.management %}
+iface {{ b.name }} inet static
+	address {{ proxmox_host_mgmt_facts.address }}/{{ proxmox_host_mgmt_facts.prefix }}
+	gateway {{ ansible_facts.default_ipv4.gateway }}
+{% else %}
+iface {{ b.name }} inet manual
+{% endif %}
+	bridge-ports {{ b.port }}
+	bridge-stp off
+	bridge-fd 0
+{% endfor %}
+
+source /etc/network/interfaces.d/*

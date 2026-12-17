@@ -23,6 +23,9 @@ What is already true:
   LAN segment as the Pis.
 - **VM 201 has `onboot=1`.** When the host boots, Proxmox starts the VM by
   itself.
+  *Amended 2026-12-16:* the VM now has `onboot: 0`, and
+  `playbooks/proxmox-host.yml` keeps it that way. gpu-power's `waking`
+  state starts it, which section 1 already allows for.
 - **The host runs nothing else.** If that changes, this design must change
   too (see "Guards").
 
@@ -179,8 +182,8 @@ The client still has no call for `stop`, `reset`, `forceStop` or a node
 
 ## Host side, by hand
 
-The Proxmox host is not managed by this repo. These steps are step 5 of the
-README's "Done by hand on Proxmox":
+*Amended 2026-12-16:* `playbooks/proxmox-host.yml` now grants these roles
+and ACLs. See the README, "Proxmox host". The original by-hand steps were:
 
 ```bash
 pveum role add K8sGpuHost --privs "Sys.PowerMgmt"

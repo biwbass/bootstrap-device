@@ -1,0 +1,116 @@
+---
+# Proxmox users, roles and ACLs for the API clients: gpu-power (README
+# "Proxmox host", ADR 0001, ADR 0003) and OPNsense's certificate push.
+# Everything is read first and changed only where it differs, so a second run
+# reports no change. Tokens are never created: see proxmox_host_api_users.
+
+- name: Read the Proxmox roles
+  ansible.builtin.command: pveum role list --output-format json
+  register: proxmox_host_pve_roles
+  changed_when: false
+  check_mode: false
+
+# `privs` comes back as one comma-separated string. `role modify` without
+# --append replaces the whole list.
+- name: Create or fix the API roles
+  vars:
+    proxmox_host_existing: >-
+      {{ proxmox_host_pve_roles.stdout | from_json
+         | selectattr('roleid', 'equalto', item.name) | first | default({}) }}
+    proxmox_host_existing_privs: >-
+      {{ (proxmox_host_existing.privs | default('')).split(',')
+         | map('trim') | reject('equalto', '') | sort }}
+  ansible.builtin.command: >-
+    pveum role {{ 'modify' if proxmox_host_existing else 'add' }} {{ item.name }}
+    --privs {{ item.privs | join(',') | quote }}
+  loop: "{{ proxmox_host_api_roles }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: proxmox_host_existing_privs != (item.privs | sort)
+  changed_when: true
+
+- name: Read the Proxmox users
+  ansible.builtin.command: pveum user list --output-format json
+  register: proxmox_host_pve_users
+  changed_when: false
+  check_mode: false
+
+- name: Create the API users
+  ansible.builtin.command: >-
+    pveum user add {{ item.user }} --comment {{ item.comment | quote }}
+  loop: "{{ proxmox_host_api_users }}"
+  loop_control:
+    label: "{{ item.user }}"
+  when: >-
+    item.user not in
+    (proxmox_host_pve_users.stdout | from_json | map(attribute='userid') | list)
+  changed_when: true
+
+# Fails for a user that doesn't exist yet (check mode on a fresh host).
+- name: Read the API users' tokens
+  ansible.builtin.command: >-
+    pveum user token list {{ item.user }} --output-format json
+  loop: "{{ proxmox_host_api_users }}"
+  loop_control:
+    label: "{{ item.user }}"
+  register: proxmox_host_pve_tokens
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop if a token is missing or has the wrong privilege separation
+  vars:
+    proxmox_host_user: "{{ item.item }}"
+    proxmox_host_token: >-
+      {{ (item.stdout | from_json if item.rc == 0 else [])
+         | selectattr('tokenid', 'equalto', item.item.token) | first | default({}) }}
+  ansible.builtin.fail:
+    msg: >-
+      {{ proxmox_host_user.user }}'s '{{ proxmox_host_user.token }}' token is
+      {{ 'missing' if not proxmox_host_token else 'not privsep ' ~ (proxmox_host_user.privsep | int) }}.
+      Its secret is shown only once, so make it by hand on the host:
+      `pveum user token add {{ proxmox_host_user.user }} {{ proxmox_host_user.token }}
+      --privsep {{ proxmox_host_user.privsep | int }}` (remove a wrong one first
+      with `pveum user token remove`). Put the secret straight into
+      {{ proxmox_host_user.secret_home }}, never into a file, then run this
+      playbook again.
+  loop: "{{ proxmox_host_pve_tokens.results }}"
+  loop_control:
+    label: "{{ item.item.user }}"
+  when: >-
+    not ansible_check_mode and (
+      not proxmox_host_token
+      or (proxmox_host_token.privsep | default(1) | int) != (proxmox_host_user.privsep | int))
+
+- name: Read the Proxmox ACLs
+  ansible.builtin.command: pveum acl list --output-format json
+  register: proxmox_host_pve_acls
+  changed_when: false
+  check_mode: false
+
+# One entry per (user, ACL) and, for a privsep token, per (token, ACL).
+- name: Work out the ACL grants
+  ansible.builtin.set_fact:
+    proxmox_host_acl_grants: >-
+      {{ proxmox_host_acl_grants | default([])
+         + [{'path': item.1.path, 'role': item.1.role, 'kind': 'users', 'ugid': item.0.user}]
+         + ([{'path': item.1.path, 'role': item.1.role, 'kind': 'tokens',
+              'ugid': item.0.user ~ '!' ~ item.0.token}] if item.0.privsep else []) }}
+  loop: "{{ proxmox_host_api_users | subelements('acls') }}"
+  loop_control:
+    label: "{{ item.0.user }} {{ item.1.path }}"
+
+- name: Grant the API ACLs
+  ansible.builtin.command: >-
+    pveum acl modify {{ item.path }} --{{ item.kind }} {{ item.ugid | quote }}
+    --roles {{ item.role }}
+  loop: "{{ proxmox_host_acl_grants }}"
+  loop_control:
+    label: "{{ item.path }} {{ item.role }} {{ item.ugid }}"
+  when: >-
+    proxmox_host_pve_acls.stdout | from_json
+    | selectattr('path', 'equalto', item.path)
+    | selectattr('roleid', 'equalto', item.role)
+    | selectattr('ugid', 'equalto', item.ugid)
+    | list | length == 0
+  changed_when: true

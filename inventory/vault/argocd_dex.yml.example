@@ -20,9 +20,8 @@
 #        ansible-vault encrypt inventory/vault/argocd_dex.yml \
 #          --vault-password-file .vault_pass.txt
 #
-# The SAME generated value must also be sealed into homelab-infra's
-# apps/dex-config/manifests/oidc-client-secrets-sealedsecret.yaml under the
-# ARGOCD_CLIENT_SECRET key (see that file's header comment for the exact
-# kubeseal command). Until both sides hold the same value, Dex login for
-# ArgoCD will fail with an OIDC client authentication error.
+# The SAME generated value must also be in OpenBao, at secret/dex/oidc-clients
+# under the ARGOCD_CLIENT_SECRET key, where Dex reads it. Until both sides
+# hold the same value, Dex login for ArgoCD will fail with an OIDC client
+# authentication error.
 argocd_dex_client_secret: "PLACEHOLDER_REPLACE_ME"

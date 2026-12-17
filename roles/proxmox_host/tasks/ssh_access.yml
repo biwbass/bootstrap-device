@@ -1,0 +1,104 @@
+---
+# Your login on the host: the user, its key, sudo, and no root
+# over SSH. Proxmox's own root@pam login in the web UI is separate and
+# untouched.
+#
+# A fresh install has no sudo and only root can log in, so the first run goes
+# in as root with -e proxmox_host_bootstrap=true (see the playbook). That run
+# sets up your user and leaves root SSH on; you set the user's password by
+# hand; the next run, as you, turns root SSH off.
+
+- name: Install sudo
+  ansible.builtin.apt:
+    name: sudo
+    state: present
+
+- name: Create the admin user
+  ansible.builtin.user:
+    name: "{{ proxmox_host_admin_user }}"
+    groups: sudo
+    append: true
+    shell: /bin/bash
+    create_home: true
+
+# sudo asks for your password (runs use -K). The play never sets or sees the
+# password: on a fresh host you set it by hand, as root, during the bootstrap
+# run. A passwordless rule from playbooks/passwordless-sudo.yml is removed.
+- name: Keep sudo asking for the admin user's password
+  ansible.builtin.file:
+    path: "/etc/sudoers.d/90-{{ proxmox_host_admin_user }}-nopasswd"
+    state: absent
+
+# `passwd -S` prints P when a usable password is set, L or NP when not.
+- name: Check whether the admin user has a password
+  ansible.builtin.command: passwd -S {{ proxmox_host_admin_user }}
+  register: proxmox_host_admin_passwd
+  changed_when: false
+  check_mode: false
+
+- name: Authorise the admin user's SSH key
+  ansible.posix.authorized_key:
+    user: "{{ proxmox_host_admin_user }}"
+    key: "{{ lookup('ansible.builtin.file', proxmox_host_admin_pubkey_file) }}"
+    state: present
+
+# Only turn root off when this run got in as a non-root user through sudo:
+# then the same way in keeps working afterwards. A bootstrap run, as root,
+# leaves it on and says so.
+- name: Note whether this run came in through sudo
+  ansible.builtin.set_fact:
+    proxmox_host_via_sudo: "{{ ansible_facts.env.SUDO_USER | default('root') != 'root' }}"
+
+- name: Leave root SSH on for now
+  ansible.builtin.debug:
+    msg: >-
+      This run logged in as root, so root SSH login stays on.
+      {% if (proxmox_host_admin_passwd.stdout.split() + ['', ''])[1] != 'P' %}
+      {{ proxmox_host_admin_user }} has no password yet, so sudo can't work:
+      set one as root with `passwd {{ proxmox_host_admin_user }}`.
+      {% endif %}
+      Check that `ssh pve` logs you in as {{ proxmox_host_admin_user }} and
+      that `sudo -v` takes your password, then run the playbook again with -K
+      and without proxmox_host_bootstrap to turn root login off.
+  when: not proxmox_host_via_sudo
+
+# Debian's sshd_config includes sshd_config.d/*.conf at the top, and sshd
+# keeps the first value it reads, so this beats the installer's
+# `PermitRootLogin yes` further down.
+- name: Check sshd reads its drop-in directory first
+  ansible.builtin.command: grep -m1 -E '^\s*Include\s+/etc/ssh/sshd_config.d/\*\.conf' /etc/ssh/sshd_config
+  changed_when: false
+  check_mode: false
+  when: proxmox_host_via_sudo
+
+- name: Turn off root SSH login
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-no-root-login.conf
+    content: |
+      # Managed by Ansible: bootstrap-device roles/proxmox_host. Local edits are overwritten.
+      # Log in as {{ proxmox_host_admin_user }} and use sudo. bootstrap-device README, "Proxmox host".
+      PermitRootLogin no
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload sshd
+  when: proxmox_host_via_sudo
+
+- name: Flush handlers so sshd runs the new setting
+  ansible.builtin.meta: flush_handlers
+
+# sshd -T prints the global settings; there are no Match blocks to vary them.
+- name: Read sshd's effective root login setting
+  ansible.builtin.command: /usr/sbin/sshd -T
+  register: proxmox_host_sshd_effective
+  changed_when: false
+  check_mode: false
+  when: proxmox_host_via_sudo
+
+- name: Check root can't log in over SSH
+  ansible.builtin.assert:
+    that: "'permitrootlogin no' in proxmox_host_sshd_effective.stdout_lines"
+    fail_msg: "sshd still allows root: {{ proxmox_host_sshd_effective.stdout_lines | select('match', 'permitrootlogin') | list }}"
+    quiet: true
+  when: proxmox_host_via_sudo and not ansible_check_mode

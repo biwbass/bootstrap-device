@@ -1,0 +1,62 @@
+---
+# A new VM 201 from the Ubuntu 24.04 cloud image. It is left stopped. Then:
+# start it, check `uname -n` is the FQDN, and run main.yml --limit gpu
+# (README "GPU Worker").
+- name: Download the Ubuntu cloud image
+  ansible.builtin.get_url:
+    url: "https://cloud-images.ubuntu.com/releases/noble/release-{{ ubuntu_cloud_image_release }}/ubuntu-24.04-server-cloudimg-amd64.img"
+    dest: "/var/lib/vz/import/ubuntu-24.04-server-cloudimg-amd64-{{ ubuntu_cloud_image_release }}.img"
+    checksum: "sha256:{{ ubuntu_cloud_image_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Stage the SSH key for cloud-init
+  ansible.builtin.copy:
+    dest: /root/.gpu-vm-sshkeys.pub
+    content: "{{ lookup('ansible.builtin.file', proxmox_host_gpu_vm_sshkeys_file) }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+
+# Proxmox picks the MAC. Nothing depends on it: the address is static,
+# through cloud-init.
+- name: Create VM 201
+  vars:
+    proxmox_host_disk_opts: discard=on,iothread=1,ssd=1
+    proxmox_host_vm_image: "/var/lib/vz/import/ubuntu-24.04-server-cloudimg-amd64-{{ ubuntu_cloud_image_release }}.img"
+  ansible.builtin.command:
+    argv: >-
+      {{ ['qm', 'create', proxmox_host_gpu_vmid | string]
+         + (proxmox_host_vm_desired | dict2items
+            | map(attribute='key') | map('regex_replace', '^', '--')
+            | zip(proxmox_host_vm_desired | dict2items | map(attribute='value') | map('string'))
+            | flatten)
+         + ['--net0', 'virtio,bridge=' ~ proxmox_host_gpu_vm_bridge,
+            '--efidisk0', proxmox_host_gpu_vm_storage ~ ':1,efitype=4m,pre-enrolled-keys=0',
+            '--scsi0', proxmox_host_gpu_vm_storage ~ ':0,import-from=' ~ proxmox_host_vm_image ~ ',' ~ proxmox_host_disk_opts,
+            '--scsi1', proxmox_host_gpu_vm_storage ~ ':' ~ proxmox_host_gpu_vm_models_size ~ ',' ~ proxmox_host_disk_opts,
+            '--ide2', proxmox_host_gpu_vm_storage ~ ':cloudinit',
+            '--sshkeys', '/root/.gpu-vm-sshkeys.pub'] }}
+  changed_when: true
+
+- name: Grow VM 201's root disk
+  ansible.builtin.command: >-
+    qm disk resize {{ proxmox_host_gpu_vmid }} scsi0 {{ proxmox_host_gpu_vm_root_size }}
+  changed_when: true
+
+- name: Remove the staged SSH key
+  ansible.builtin.file:
+    path: /root/.gpu-vm-sshkeys.pub
+    state: absent
+
+- name: Say what comes next
+  ansible.builtin.debug:
+    msg: >-
+      VM {{ proxmox_host_gpu_vmid }} is built and stopped. Start it
+      (`qm start {{ proxmox_host_gpu_vmid }}`). Cloud-init gives it the short
+      hostname, so in the VM write `prefer_fqdn_over_hostname: true` to
+      /etc/cloud/cloud.cfg.d/99-fqdn-hostname.cfg, run `sudo hostnamectl
+      set-hostname {{ proxmox_host_gpu_vm_name }}`, and check `uname -n`
+      prints {{ proxmox_host_gpu_vm_name }} (README "The node-name trap").
+      Then run main.yml --limit gpu (README "GPU Worker").
