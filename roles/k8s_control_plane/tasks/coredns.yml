@@ -1,0 +1,51 @@
+---
+# At most one CoreDNS replica per node. kubeadm's Deployment has only a
+# *preferred* anti-affinity, so when a worker is cordoned both replicas can
+# land on the other one, and if that node overloads, DNS fails for the whole
+# cluster. With this spread, a replica that has no free node to go to waits
+# in Pending instead. See README "CoreDNS Placement".
+#
+# kubeadm owns the Deployment and `kubeadm upgrade apply` re-renders it, so
+# this runs from the role and again in the Verify play of
+# playbooks/kubernetes-upgrade.yml. A no-op when the spread is already set.
+- name: Read the CoreDNS Deployment
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system
+    get deployment coredns -o json
+  register: k8s_control_plane_coredns_deployment
+  changed_when: false
+  check_mode: false
+
+- name: Spread CoreDNS replicas across nodes
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig=/etc/kubernetes/admin.conf
+      - -n
+      - kube-system
+      - patch
+      - deployment
+      - coredns
+      - --type=merge
+      - -p
+      - "{{ {'spec': {'template': {'spec': {'topologySpreadConstraints': k8s_control_plane_coredns_spread}}}} | to_json }}"
+  changed_when: true
+  when: >-
+    (k8s_control_plane_coredns_deployment.stdout | from_json).spec.template.spec.topologySpreadConstraints
+    | default([]) != k8s_control_plane_coredns_spread
+  vars:
+    # nodeTaintsPolicy Honor leaves out the GPU worker, whose taint CoreDNS
+    # doesn't tolerate, and cordoned nodes. The control plane's taint is
+    # soft, so it still counts as a place to go.
+    k8s_control_plane_coredns_spread:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        nodeTaintsPolicy: Honor
+        labelSelector:
+          matchLabels:
+            k8s-app: kube-dns
