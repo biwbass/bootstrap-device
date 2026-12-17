@@ -1,10 +1,20 @@
 ---
-- name: Install containerd
+# Two sources, chosen per host (README "containerd source per distribution"):
+# the distribution's `containerd` package by default, or Docker's
+# `containerd.io` where k8s_common_containerd_from_docker is set (the Debian Pi
+# workers that need containerd 2.x). The two conflict; apt swaps one for the
+# other.
+- name: Install containerd from the distribution
   become: true
   become_method: ansible.builtin.sudo
   ansible.builtin.apt:
     name: containerd
     state: present
+  when: not k8s_common_containerd_from_docker
+
+- name: Install containerd.io from Docker's apt repo
+  ansible.builtin.import_tasks: containerd_docker.yml
+  when: k8s_common_containerd_from_docker
 
 # Ubuntu 24.04's containerd package (2.2.1-0ubuntu1~24.04) ships no
 # /etc/containerd at all, so the `containerd config default >` redirect below
@@ -30,11 +40,33 @@
   register: k8s_common_containerd_config_raw
   when: k8s_common_containerd_config_stat.stat.exists
 
+# The config schema version the installed containerd writes: 2 on 1.7, 3 on
+# 2.x. A config of the other schema means the package changed major under it.
+# dpkg keeps the old config.toml when containerd.io replaces Debian's
+# containerd (it is a conffile, and the apt module answers "keep" to the
+# prompt), so a 1.7 config would otherwise outlive the switch to 2.x, and a 2.x
+# one would stop 1.7 starting on rollback.
+#
+# check_mode: false because it only reads. In --check before a package swap it
+# still sees the old containerd, so the regeneration shows up on the real run.
+- name: Read the config version the installed containerd generates
+  ansible.builtin.shell: |
+    set -o pipefail
+    containerd config default | sed -n 's/^version *= *\([0-9][0-9]*\).*/\1/p'
+  args:
+    executable: /bin/bash
+  register: k8s_common_containerd_default_version
+  changed_when: false
+  check_mode: false
+
+# A config with no version line is schema 1.
 - name: Determine if containerd config needs (re)generating
   ansible.builtin.set_fact:
     k8s_common_containerd_config_needs_regen: >-
       {{ not k8s_common_containerd_config_stat.stat.exists or
-         ((k8s_common_containerd_config_raw.content | b64decode) is search('disabled_plugins\s*=\s*\[[^\]]*"cri"[^\]]*\]')) }}
+         ((k8s_common_containerd_config_raw.content | b64decode) is search('disabled_plugins\s*=\s*\[[^\]]*"cri"[^\]]*\]')) or
+         ((k8s_common_containerd_config_raw.content | b64decode | regex_findall('(?m)^version\s*=\s*(\d+)') | first | default('1'))
+          != k8s_common_containerd_default_version.stdout | trim) }}
 
 - name: Generate clean containerd default config
   become: true

@@ -1189,6 +1189,91 @@ deliberately not in `main.yml`.
 unauthenticated but serves metrics only — no key/value access — which is the
 standard trade-off for this on a trusted LAN.
 
+## containerd source per distribution
+
+Each node runs its distribution's `containerd` package, except where
+`k8s_common_containerd_from_docker` is set in host_vars. Those nodes get
+`containerd.io` from Docker's apt repo, pinned and held:
+
+| Node | Package | containerd |
+|---|---|---|
+| control plane (Ubuntu 26.04) | Ubuntu `containerd` | 2.2.2 |
+| `gpu-worker` (Ubuntu 24.04) | Ubuntu `containerd` | 2.2.1 |
+| `pi5-gpio` (Debian trixie) | Docker `containerd.io` | `containerd_package_version` (2.4.x) |
+| `pi5-ml` (Debian trixie) | Debian `containerd` | 1.7.24 |
+
+The reason is **Kubernetes user namespaces** (`hostUsers: false`), which
+Debian's containerd 1.7 cannot run. They let the privileged dind workloads on
+gpio map their root to an unprivileged host UID (biwbass/bootstrap-device#106).
+ml has no untrusted pods and stays on 1.7 for now.
+
+The gap between 2.4.x on gpio and 2.2.x on the Ubuntu nodes doesn't matter to
+Kubernetes. Expect it, and don't "fix" it by moving the Ubuntu nodes.
+
+- **Pins** are in `inventory/group_vars/all.yml`: `containerd_package_version`
+  and `docker_apt_key_fingerprint`. The role fetches Docker's key on the
+  control node (which needs `gpg`) and refuses it unless the fingerprint
+  matches.
+- **The flag is per host, not per distribution.** Turning it on swaps the
+  package and restarts containerd, which restarts every pod on the node. Only
+  set it on a node you are about to drain.
+- **The config is regenerated** when the installed containerd's config schema
+  (`version = 2` on 1.7, `3` on 2.x) differs from `config.toml`'s, so the
+  switch and its rollback both get a fresh config. The usual edits
+  (`SystemdCgroup`, CNI `bin_dir`, `config_path`) then run as on any node.
+- **`os-patch.yml` leaves it alone,** because the package is held.
+
+### Switching a node to containerd.io
+
+1. Check Longhorn volumes have healthy replicas on another node, then drain:
+
+   ```bash
+   kubectl drain gpio.k8s.internal --ignore-daemonsets --delete-emptydir-data
+   ```
+
+2. Set `k8s_common_containerd_from_docker: true` in the host's host_vars, then
+   check and run:
+
+   ```bash
+   ansible-playbook main.yml -i inventory/hosts.yml --limit pi5-gpio --check --diff
+   ansible-playbook main.yml -i inventory/hosts.yml --limit pi5-gpio
+   ```
+
+   `--check` can't resolve `containerd.io` before Docker's repo exists, so it
+   reports the install instead of simulating it. The config regeneration shows
+   up on the real run.
+
+3. Confirm the runtime, then uncordon:
+
+   ```bash
+   kubectl-ro get node gpio.k8s.internal -o wide   # CONTAINER-RUNTIME containerd://2.4.x
+   kubectl uncordon gpio.k8s.internal
+   ```
+
+4. Run the playbook again: it should report `changed=0`.
+
+### Bumping containerd.io
+
+Find the version with `apt-cache madison containerd.io` on the node. Drain,
+run `sudo apt-mark unhold containerd.io` on the node, change
+`containerd_package_version`, run the playbook limited to that host, and
+uncordon. Without the unhold, apt stops with "Held packages were changed".
+That's the guard, so don't add `allow_change_held_packages`.
+
+### Rolling back to Debian's containerd
+
+Drain, then on the node:
+
+```bash
+sudo apt-mark unhold containerd.io
+```
+
+Remove `k8s_common_containerd_from_docker` from host_vars and run the playbook
+limited to the host. It installs Debian's `containerd`, which swaps out
+`containerd.io`, then regenerates the config for 1.7 and restarts
+containerd. Uncordon. Docker's apt source and key stay on the node and are
+harmless. Delete `/etc/apt/sources.list.d/docker.sources` if you want them gone.
+
 ## Container Registry Mirrors
 
 Points containerd on every node at the in-cluster pull-through caches, so image
@@ -1255,8 +1340,11 @@ The nodes do not agree, and the role handles both:
 
 | Node | containerd | Registry stanza |
 |---|---|---|
-| control plane (Ubuntu 26.04) | 2.2.2 | `plugins.'io.containerd.cri.v1.images'.registry` |
-| `pi5-gpio`, `pi5-ml` (Debian trixie) | 1.7.24 | `plugins."io.containerd.grpc.v1.cri".registry` |
+| control plane, `gpu-worker`, `pi5-gpio` | 2.x | `plugins.'io.containerd.cri.v1.images'.registry` |
+| `pi5-ml` (Debian trixie) | 1.7.24 | `plugins."io.containerd.grpc.v1.cri".registry` |
+
+See [containerd source per distribution](#containerd-source-per-distribution)
+for which package each node runs.
 
 The `hosts.toml` format is identical across both. What differs is more than
 the stanza name and the quoting (`""` on 1.7, `''` on 2.x) — **on 2.x the

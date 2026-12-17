@@ -30,3 +30,10 @@ k8s_common_registry_mirrors:
 # Where containerd looks for per-registry host configuration. Referenced from
 # containerd.yml, which writes this value into config.toml's `config_path`.
 k8s_common_registry_certs_dir: /etc/containerd/certs.d
+
+# Install containerd.io from Docker's apt repo instead of the distribution's
+# containerd (tasks/containerd_docker.yml, issue #106). Debian only. Opt-in per
+# host rather than by distribution, because switching restarts containerd and
+# every pod on the node: a plain main.yml run must not do that to a node that
+# was not drained for it. Set it in the host's host_vars once it is drained.
+k8s_common_containerd_from_docker: false
