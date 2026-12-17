@@ -287,8 +287,41 @@ the shared folder, Edit → NFS Permissions → Create:
   cannot write, which surfaces as probe exit 11 or 12 rather than a mount
   failure.
 
-Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours,
-3 kept locally as staging, 28 kept remotely (a week).
+Snapshots are ~30 MB gzipped, so frequency is cheap. Defaults: every 6 hours
+and 10 minutes after each boot, 3 kept locally as staging, 28 kept remotely (a
+week).
+
+### Snapshot at shutdown
+
+The same playbook installs `etcd-snapshot-on-shutdown.service`. It takes a
+local, verified snapshot whenever the control plane is told to power off, and
+the next normal run ships it. A normal run ships any staged snapshot the export
+doesn't have yet, so one staged while the NAS was down catches up the same way.
+
+This is for the Mac's update restarts ([#111](https://github.com/biwbass/bootstrap-device/issues/111)). The VM runner's own `vm-ctl
+snapshot` goes over SSH, and during an update restart the Mac loses its path to
+the guest before that runs. The guest still gets the ACPI power button.
+
+How it works:
+
+- **The service holds a logind delay lock** (`systemd-inhibit --mode=delay`).
+  On `PrepareForShutdown`, it runs `etcd-snapshot.sh --local` and exits, which
+  releases the lock. An `ExecStop=` would be too late: once shutdown begins,
+  systemd stops every container scope at once, etcd's included.
+- **Local only**, because the guest's network may be gone too. The 10-minute
+  boot run ships it.
+- **Bounded**: the snapshot is killed after `etcd_snapshot_shutdown_timeout`
+  (25 s), and logind waits at most `etcd_snapshot_inhibit_delay_max_sec` (30 s,
+  pinned in `/etc/systemd/logind.conf.d/zz-etcd-snapshot-inhibit-delay.conf`).
+- **Skipped if a snapshot from the last 10 minutes is already staged**, so a
+  runner stop that did reach the guest doesn't take two.
+
+Check that it's armed:
+
+```bash
+systemd-inhibit --list    # shows etcd-snapshot ... shutdown ... delay
+journalctl -b -1 -u etcd-snapshot-on-shutdown   # what it did at the last shutdown
+```
 
 ### Heartbeats to n8n
 
@@ -1722,7 +1755,10 @@ pinned `vm_machine` afterwards.
 - **The guest's IP is fixed at install time.** It comes from the DHCP lease the
   MAC pins; if that ever moves, rerun the playbook or set `vm_guest_ip`.
 - **The shutdown is best effort at a system shutdown**: macOS can cut a daemon's
-  `ExitTimeOut` short. The 6-hourly etcd snapshot timer is the backstop.
+  `ExitTimeOut` short. During an update restart the Mac can't reach the guest
+  over SSH, so the runner logs `cannot reach the guest` and skips the cordon.
+  The guest's own shutdown hook still takes a snapshot (see [Snapshot at
+  shutdown](#snapshot-at-shutdown)). The 6-hourly timer is the backstop.
 
 ## OpenBao
 

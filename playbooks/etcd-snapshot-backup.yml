@@ -146,6 +146,66 @@
         mode: "0644"
       notify: Reload systemd
 
+    # The shutdown hook (bootstrap-device#111): a local snapshot taken inside
+    # the guest when it is told to power off, for the update restarts where
+    # the Mac can't reach it to run `vm-ctl snapshot`. See the script for why
+    # it holds a logind delay lock rather than using ExecStop=.
+    - name: Install gdbus for the shutdown hook
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.apt:
+        name: libglib2.0-bin
+        state: present
+
+    - name: Install the shutdown hook
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.template:
+        src: etcd-snapshot-on-shutdown.sh.j2
+        dest: "{{ etcd_snapshot_shutdown_script }}"
+        owner: root
+        group: root
+        mode: "0700"
+      notify: Restart the shutdown hook
+
+    - name: Install the shutdown hook's service
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.template:
+        src: etcd-snapshot-on-shutdown.service.j2
+        dest: /etc/systemd/system/etcd-snapshot-on-shutdown.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: etcd_snapshot_hook_unit
+      notify:
+        - Reload systemd
+        - Restart the shutdown hook
+
+    - name: Create the logind drop-in directory
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.file:
+        path: /etc/systemd/logind.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Drop-ins from /usr/lib and /etc are read in one list sorted by file name,
+    # and the last setting wins. zz- sorts after the unattended-upgrades
+    # package's unattended-upgrades-logind-maxdelay.conf.
+    - name: Pin how long logind waits for delay locks
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.template:
+        src: logind-inhibit-delay.conf.j2
+        dest: /etc/systemd/logind.conf.d/zz-etcd-snapshot-inhibit-delay.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload logind
+
     - name: Reload systemd now, before enabling the timer
       ansible.builtin.meta: flush_handlers
 
@@ -156,6 +216,57 @@
         name: etcd-snapshot.timer
         enabled: true
         state: started
+
+    # On a first install in check mode the unit file was never written, so
+    # systemd has nothing to enable yet.
+    - name: Enable and start the shutdown hook
+      when: not (ansible_check_mode and etcd_snapshot_hook_unit is changed)
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.systemd_service:
+        name: etcd-snapshot-on-shutdown.service
+        enabled: true
+        state: started
+
+    # The hook only helps if logind lists its delay lock and will wait long
+    # enough for it. Both are cheap to read, so check them rather than assume.
+    - name: Verify the shutdown hook holds its delay lock
+      when: not ansible_check_mode
+      block:
+        - name: List logind's inhibitors and its maximum delay
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.shell: |
+            set -o pipefail
+            systemd-inhibit --list --no-pager --no-legend
+            echo "max_delay_usec=$(busctl get-property org.freedesktop.login1 \
+              /org/freedesktop/login1 org.freedesktop.login1.Manager \
+              InhibitDelayMaxUSec | awk '{print $2}')"
+          args:
+            executable: /bin/bash
+          register: etcd_snapshot_inhibitors
+          changed_when: false
+          # The service may still be starting the moment after state: started.
+          retries: 5
+          delay: 2
+          until: "'etcd-snapshot' in etcd_snapshot_inhibitors.stdout"
+
+        - name: Assert the lock is held and the delay is long enough
+          ansible.builtin.assert:
+            that:
+              - "'etcd-snapshot' in etcd_snapshot_inhibitors.stdout"
+              - >-
+                (etcd_snapshot_inhibitors.stdout_lines
+                | select('match', 'max_delay_usec=') | first
+                | split('=') | last | int)
+                >= (etcd_snapshot_shutdown_timeout | int + 2) * 1000000
+            fail_msg: >-
+              logind does not list a delay lock from etcd-snapshot, or waits
+              less than the hook's {{ etcd_snapshot_shutdown_timeout }}s timeout.
+              Check: systemctl status etcd-snapshot-on-shutdown; systemd-inhibit --list.
+              Got: {{ etcd_snapshot_inhibitors.stdout }}
+            success_msg: Shutdown hook holds its delay lock.
+            quiet: true
 
     # Running it once here is the point of the whole playbook: an untested
     # backup is a guess. This proves the script can reach etcd, that the
@@ -250,3 +361,23 @@
       become_method: ansible.builtin.sudo
       ansible.builtin.systemd_service:
         daemon_reload: true
+
+    # logind re-reads logind.conf.d on reload (CanReload=yes); sessions and
+    # inhibitors are untouched.
+    - name: Reload logind
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.systemd_service:
+        name: systemd-logind
+        state: reloaded
+
+    # Picks up a changed script or unit. A restart only drops and retakes the
+    # delay lock; it does not run a snapshot.
+    - name: Restart the shutdown hook
+      # Check mode restarts nothing, and on a first install the unit isn't there.
+      when: not ansible_check_mode
+      become: true
+      become_method: ansible.builtin.sudo
+      ansible.builtin.systemd_service:
+        name: etcd-snapshot-on-shutdown.service
+        state: restarted

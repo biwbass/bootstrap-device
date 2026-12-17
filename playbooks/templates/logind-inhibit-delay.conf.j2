@@ -1,0 +1,7 @@
+# Managed by playbooks/etcd-snapshot-backup.yml — do not hand-edit.
+#
+# How long logind holds a shutdown for delay locks. etcd-snapshot-on-shutdown
+# needs a few seconds for a local snapshot. The unattended-upgrades package
+# ships the same value today; this keeps the hook from depending on it.
+[Login]
+InhibitDelayMaxSec={{ etcd_snapshot_inhibit_delay_max_sec }}

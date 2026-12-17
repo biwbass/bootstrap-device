@@ -204,7 +204,9 @@ graceful_stop() {
     ctl cordon || log "WARNING: cordon failed; continuing"
     ctl snapshot || log "WARNING: snapshot failed; powering off anyway"
   else
-    log "WARNING: cannot reach the guest over SSH; skipping cordon and snapshot"
+    # Typical of a macOS update restart (bootstrap-device#111). The guest's own
+    # shutdown hook takes a local snapshot when the power button arrives.
+    log "WARNING: cannot reach the guest over SSH; skipping cordon (the guest snapshots itself on shutdown)"
   fi
   power_off
   log "stopped"

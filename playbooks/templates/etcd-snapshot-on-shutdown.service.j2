@@ -1,0 +1,22 @@
+# Managed by playbooks/etcd-snapshot-backup.yml — do not hand-edit.
+[Unit]
+Description=Take a local etcd snapshot when the control plane shuts down
+Documentation=https://github.com/biwbass/bootstrap-device/issues/111
+# logind and D-Bus must be up for the delay lock and the signal. containerd is
+# what the snapshot script reaches etcd through.
+After=dbus.service systemd-logind.service containerd.service
+Wants=containerd.service
+
+[Service]
+Type=simple
+# systemd-inhibit takes the delay lock, then runs the hook as its child. The lock
+# lasts as long as the hook does, and the hook exits once the snapshot is done.
+ExecStart=/usr/bin/systemd-inhibit --what=shutdown --mode=delay \
+  --who=etcd-snapshot --why="Take a verified etcd snapshot before shutdown" \
+  {{ etcd_snapshot_shutdown_script }}
+# Only a lost signal stream exits non-zero; take the lock again.
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

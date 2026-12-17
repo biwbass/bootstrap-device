@@ -1,0 +1,59 @@
+#!/bin/bash
+# Managed by playbooks/etcd-snapshot-backup.yml — do not hand-edit.
+#
+# Takes a local, verified etcd snapshot when the control plane starts to shut
+# down (bootstrap-device#111).
+#
+# Runs under `systemd-inhibit --mode=delay` (etcd-snapshot-on-shutdown.service),
+# so logind holds the shutdown for up to InhibitDelayMaxSec after it announces
+# PrepareForShutdown. During that window nothing has been stopped yet: etcd and
+# containerd are still running. Once systemd's shutdown begins it stops every
+# container scope at once, so an ordinary ExecStop= would find etcd already
+# gone.
+#
+# This is what covers the Mac's update restarts. The runner's `vm-ctl snapshot`
+# goes over SSH, and by the time it runs the Mac has already lost its path to
+# the guest. The guest still gets the ACPI power button over QMP, and logind
+# turns that into a shutdown it can delay.
+#
+# --local because the network may be gone too. The next normal run ships what
+# this leaves in the staging directory.
+set -uo pipefail
+
+STAGE_DIR="{{ etcd_snapshot_stage_dir }}"
+SKIP_IF_NEWER_MIN={{ etcd_snapshot_shutdown_skip_if_newer_min }}
+TIMEOUT={{ etcd_snapshot_shutdown_timeout }}
+
+log() { echo "[etcd-snapshot-on-shutdown] $*"; }
+
+take_snapshot() {
+  # The runner's `vm-ctl snapshot` (when it got through) or a timer run has
+  # just taken one; another adds nothing and only delays the shutdown.
+  if [ -n "$(find "$STAGE_DIR" -maxdepth 1 -name 'etcd-*.db.gz' -mmin "-${SKIP_IF_NEWER_MIN}" 2>/dev/null | head -1)" ]; then
+    log "a snapshot from the last ${SKIP_IF_NEWER_MIN} min is already staged; skipping"
+    return 0
+  fi
+  log "shutdown announced; taking a local snapshot"
+  if timeout "$TIMEOUT" {{ etcd_snapshot_script }} --local; then
+    log "snapshot staged"
+  else
+    log "WARNING: shutdown snapshot failed or timed out (exit $?); shutting down anyway"
+  fi
+}
+
+# Delay locks are released when this process exits, so it waits here until
+# PrepareForShutdown(true) arrives, takes the snapshot and exits. Matches both
+# PrepareForShutdown and PrepareForShutdownWithMetadata (systemd 256+), which
+# logind sends together; only the first one counts.
+while IFS= read -r line; do
+  case "$line" in
+    *".PrepareForShutdown"*" (true"*)
+      take_snapshot
+      exit 0 ;;
+  esac
+done < <(gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1)
+
+# gdbus exited without a shutdown being announced (dbus restarted, say).
+# Fail, so systemd restarts the unit and the lock is taken again.
+log "ERROR: lost the logind signal stream; exiting for a restart"
+exit 1

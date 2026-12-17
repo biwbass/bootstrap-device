@@ -9,7 +9,19 @@
 # plane in pieces. Same reasoning puts this in a systemd timer on the host
 # rather than a CronJob in the cluster: a backup that needs the cluster healthy
 # in order to run is not a backup.
+#
+#   etcd-snapshot.sh           take, verify, stage and ship (the timer, vm-ctl)
+#   etcd-snapshot.sh --local   take, verify and stage only. The shutdown hook
+#                              uses this: the network may already be gone, and
+#                              the next normal run ships what it left behind.
 set -euo pipefail
+
+LOCAL_ONLY=no
+case "${1:-}" in
+  "") ;;
+  --local) LOCAL_ONLY=yes ;;
+  *) echo "usage: $0 [--local]" >&2; exit 2 ;;
+esac
 
 STAGE_DIR="{{ etcd_snapshot_stage_dir }}"
 KEEP_LOCAL={{ etcd_snapshot_keep_local }}
@@ -99,7 +111,9 @@ gzip -f "${STAGE_DIR}/${NAME}"
 ARCHIVE="${STAGE_DIR}/${NAME}.gz"
 log "staged $(du -h "$ARCHIVE" | cut -f1) at ${ARCHIVE}"
 
-if [ "$REMOTE_ENABLED" = "yes" ]; then
+if [ "$LOCAL_ONLY" = "yes" ]; then
+  log "local only: staged, not shipped. The next normal run ships it."
+elif [ "$REMOTE_ENABLED" = "yes" ]; then
   # NFS rather than scp/rsync, because DSM only grants SSH to accounts in the
   # administrators group -- so an SSH-based copy would mean parking a key that
   # grants NAS admin on the control plane, which is the machine most exposed to
@@ -122,9 +136,6 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
   DEST="${NFS_MOUNTPOINT}/${NFS_SUBDIR}"
   mkdir -p "$DEST" || die "cannot create ${DEST} on the export -- check the export's squash setting"
 
-  # Copy to a temp name and rename into place. A rename within the same
-  # filesystem is atomic, so a run interrupted mid-copy never leaves a
-  # half-written file that looks like a finished snapshot.
   # Copy to a dot-prefixed temp name and rename into place. A rename within one
   # filesystem is atomic, so an interrupted run never leaves a half-written file
   # that looks like a finished snapshot.
@@ -143,6 +154,27 @@ if [ "$REMOTE_ENABLED" = "yes" ]; then
   # is worth keeping even if the PKI copy failed, and dying here would leave the
   # export holding a snapshot while the run reports failure.
   [ -n "$PKI_ARCHIVE" ] && { ship "$PKI_ARCHIVE" && log "shipped PKI" || log "WARNING: PKI copy failed"; }
+
+  # Ship any older staged snapshot the export doesn't have yet, with its PKI.
+  # That is how a --local snapshot from the shutdown hook, or one staged while
+  # the NAS was down, gets off the host. Missing or a different size counts as
+  # not there. Best effort: this run's own snapshot is already shipped.
+  for staged in "${STAGE_DIR}"/etcd-*.db.gz; do
+    if [ ! -e "$staged" ] || [ "$staged" = "$ARCHIVE" ]; then continue; fi
+    base=$(basename "$staged")
+    remote_size=$(stat -c%s "${DEST}/${base}" 2>/dev/null || echo 0)
+    if [ "$(stat -c%s "$staged")" = "$remote_size" ]; then continue; fi
+    if ! ship "$staged"; then
+      log "WARNING: could not ship pending ${base}"
+      continue
+    fi
+    log "shipped pending ${base}"
+    ts=${base#etcd-}
+    ts=${ts%.db.gz}
+    if [ -e "${STAGE_DIR}/pki-${ts}.tar.gz" ] && ! ship "${STAGE_DIR}/pki-${ts}.tar.gz"; then
+      log "WARNING: PKI copy for ${ts} failed"
+    fi
+  done
 
   # Verify it is actually there and the right size, rather than trusting that
   # cp returned 0 against a mount that silently went read-only.
