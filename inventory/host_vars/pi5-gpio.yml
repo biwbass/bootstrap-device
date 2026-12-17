@@ -10,3 +10,8 @@ ci_disk_device: /dev/nvme0n1
 # and biwbass/bootstrap-device#106. Drain the node before the first run with
 # this set: it restarts containerd.
 k8s_common_containerd_from_docker: true
+
+# Kata Containers (roles/kata_node): VM-isolated CI runner pods. gpio first;
+# ml follows once the boot tests pass. See README "Kata Containers" and
+# biwbass/bootstrap-device#123.
+kata_node_enabled: true

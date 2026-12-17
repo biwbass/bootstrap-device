@@ -29,6 +29,14 @@
   roles:
     - gpu_node
 
+# Kata Containers, for VM-isolated CI runner pods. Only on hosts that set
+# kata_node_enabled in host_vars. biwbass/bootstrap-device#123.
+- name: Install Kata Containers on the Pi workers
+  hosts: raspberry_pi
+  roles:
+    - role: kata_node
+      when: kata_node_enabled | default(false)
+
 - name: Initial machine setup
   hosts: workers
 

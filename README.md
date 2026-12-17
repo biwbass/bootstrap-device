@@ -15,6 +15,7 @@ This project bootstraps a kubeadm-based Kubernetes cluster across a control-plan
 - **Development Tools**: Git and other essential development packages
 - **Oh-My-ZSH**: Popular ZSH shell framework for enhanced terminal experience (control plane + workers)
 - **Machine Learning**: Additional ML-related tooling and setup for designated worker(s)
+- **Kata Containers**: a VM per pod for CI runners on the Pi workers that opt in — see [Kata Containers](#kata-containers)
 - **CI Disk**: a separate NVMe drive on gpio for CI scratch space, so Docker-in-Docker jobs stay off the USB SSD — see [CI Disk](#ci-disk)
 - **MLX Inference Host**: `mlx-openai-server` on an Apple-Silicon Mac (`pi.dev`), run as a launchd daemon and serving an OpenAI-compatible API to the cluster — see [MLX Inference Host](#mlx-inference-host-pidev)
 
@@ -1385,6 +1386,50 @@ limited to the host. It installs Debian's `containerd`, which swaps out
 `containerd.io`, then regenerates the config for 1.7 and restarts
 containerd. Uncordon. Docker's apt source and key stay on the node and are
 harmless. Delete `/etc/apt/sources.list.d/docker.sources` if you want them gone.
+
+## Kata Containers
+
+`roles/kata_node` installs [Kata Containers](https://katacontainers.io) on Pi
+workers that set `kata_node_enabled: true` in their host vars (gpio for now).
+Pods that ask for the `kata` RuntimeClass (in homelab-infra) each run in
+their own small VM, so a kernel exploit in a CI job lands in the VM's
+kernel, not the node's. This is step 3 of biwbass/homelab-infra#293, tracked
+in biwbass/bootstrap-device#123.
+
+What the role does:
+
+- **Install:** downloads the pinned `kata-static` arm64 release (`kata_version`
+  and its sha256 in `inventory/group_vars/all.yml`), and unpacks it to
+  `/opt/kata`: QEMU, the runtime-rs shim, and Kata's guest kernel and image.
+  A marker file per version makes reruns do nothing.
+- **Config:** writes `config.d/50-homelab.toml` over Kata's shipped
+  `configuration-qemu-runtime-rs.toml`. Pod annotations can't change VM
+  settings, and each VM starts with `kata_node_default_memory_mb` (512),
+  with container memory limits hotplugged on top.
+- **containerd:** adds the `kata` runtime in
+  `/etc/containerd/conf.d/50-kata.toml` and restarts containerd. Running
+  containers keep running. `privileged_without_host_devices` keeps host
+  devices (`/dev/kvm`, ml's `/dev/hailo0`) out of privileged containers in a
+  VM.
+- **Label:** labels the Node `homelab/kata=true`, which the RuntimeClass
+  selects on.
+
+Why QEMU with runtime-rs: the Pis run the 16K-page kernel, which gVisor
+doesn't support. Kata's Firecracker path needs a devmapper thin pool, and
+its arm64 bundle ships no Firecracker binary. QEMU with the runtime-rs shim
+is known to work on a Pi 5 with this kernel.
+
+```bash
+ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio --check --diff
+```
+
+**Bumping `kata_version`** replaces `/opt/kata` whole, which breaks pods
+already running in Kata VMs on that node, so drain it first. Take the new
+checksum from GitHub's digest for the asset:
+
+```bash
+gh api repos/kata-containers/kata-containers/releases/tags/<version> --jq '.assets[]|select(.name|endswith("-arm64.tar.zst"))|"\(.name) \(.digest)"'
+```
 
 ## Container Registry Mirrors
 

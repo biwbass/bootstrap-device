@@ -1,0 +1,17 @@
+---
+# Kata Containers on the Pi workers (biwbass/bootstrap-device#123, step 3 of
+# biwbass/homelab-infra#293). The version and checksum are pinned in
+# inventory/group_vars/all.yml (kata_version, kata_static_arm64_sha256).
+
+# Off unless a host sets it in host_vars: the role does nothing elsewhere.
+kata_node_enabled: false
+
+# Where the kata-static release unpacks. The tarball's paths start with
+# ./opt/kata, so this is fixed by the release, not a choice.
+kata_node_dir: /opt/kata
+kata_node_config_dir: "{{ kata_node_dir }}/share/defaults/kata-containers/runtime-rs"
+
+# Memory each VM starts with, in MiB. Container memory limits are hotplugged
+# on top. 512 suits the boot tests; the runner size is set in stage B, once
+# measured.
+kata_node_default_memory_mb: 512

@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+#
+# The Kata runtime (QEMU, runtime-rs shim), as a containerd 2.x drop-in.
+# containerd's generated config.toml (owned by
+# roles/k8s_common/tasks/containerd.yml) already carries
+# imports = ['/etc/containerd/conf.d/*.toml'], so this file is merged in
+# without touching config.toml.
+#
+# Not the default runtime. Pods select it with the `kata` RuntimeClass
+# (homelab-infra), whose handler is the runtime name below.
+version = 3
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kata]
+  runtime_type = 'io.containerd.kata.v2'
+  runtime_path = '{{ kata_node_dir }}/runtime-rs/bin/containerd-shim-kata-v2'
+  # A privileged container in a Kata pod gets the VM's devices, not the
+  # node's. Without this it would get every host device passed in, /dev/kvm
+  # and ml's /dev/hailo0 included.
+  privileged_without_host_devices = true
+
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kata.options]
+    ConfigPath = '{{ kata_node_config_dir }}/configuration-qemu-runtime-rs.toml'
