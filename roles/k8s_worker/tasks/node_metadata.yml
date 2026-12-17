@@ -1,0 +1,40 @@
+---
+# Labels and taints set through the API on an already-registered Node, from
+# the control plane's admin kubeconfig (as roles/gpu_node does for its label).
+# kubelet_register_taints only applies at registration, so a node that is
+# already in the cluster needs this path. Both default to nothing.
+#
+# k8s_worker_node_labels:  {key: value, ...}
+# k8s_worker_node_taints:  ["key=value:Effect", ...]
+#
+# homelab/untrusted on gpio: biwbass/homelab-infra#293. Pods that run
+# privileged, untrusted CI code select it and tolerate its taint; everything
+# else stays off the node unless it tolerates the taint.
+
+- name: Label the node
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }}
+    {{ item.key }}={{ item.value }} --overwrite
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  loop: "{{ k8s_worker_node_labels | default({}) | dict2items }}"
+  register: k8s_worker_label
+  # kubectl prints "node/<name> not labeled" when the label is already set.
+  changed_when: "'not labeled' not in k8s_worker_label.stdout"
+  when: not ansible_check_mode
+
+- name: Taint the node
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf taint node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }}
+    {{ item }} --overwrite
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  loop: "{{ k8s_worker_node_taints | default([]) }}"
+  register: k8s_worker_taint
+  # "not tainted" when the taint is already there.
+  changed_when: "'not tainted' not in k8s_worker_taint.stdout"
+  when: not ansible_check_mode

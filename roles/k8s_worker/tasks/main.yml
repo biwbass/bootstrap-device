@@ -1,3 +1,6 @@
 ---
 - name: Join this worker to the cluster
   ansible.builtin.import_tasks: kubeadm_join.yml
+
+- name: Set the node's labels and taints
+  ansible.builtin.import_tasks: node_metadata.yml

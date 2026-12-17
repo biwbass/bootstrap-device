@@ -1436,6 +1436,27 @@ checksum from GitHub's digest for the asset:
 gh api repos/kata-containers/kata-containers/releases/tags/<version> --jq '.assets[]|select(.name|endswith("-arm64.tar.zst"))|"\(.name) \(.digest)"'
 ```
 
+## Node labels and taints
+
+`roles/k8s_worker/tasks/node_metadata.yml` sets labels and taints through the
+API on a Node that is already registered (`kubelet_register_taints` only
+applies at registration). Set `k8s_worker_node_labels` (a map) and
+`k8s_worker_node_taints` (a list of `key=value:Effect`) in the host's
+host_vars. Reruns report `changed=0`.
+
+gpio uses it for `homelab/untrusted=true` plus the `homelab/untrusted=true:NoSchedule`
+taint (biwbass/homelab-infra#293, #296): the privileged dind CI runners select
+the label and tolerate the taint. **The taint affects every pod on gpio
+without a toleration.** `NoSchedule` evicts nothing, but a pod that is
+recreated there stays Pending (or, for a Deployment, moves to ml), and a
+DaemonSet without a toleration can't come back on gpio at all (Longhorn's
+four, nginx-gateway, metallb-speaker). Add the tolerations in homelab-infra
+first, then apply:
+
+```bash
+ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio --check --diff
+```
+
 ## Container Registry Mirrors
 
 Points containerd on every node at the in-cluster pull-through caches, so image
