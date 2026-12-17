@@ -8,3 +8,16 @@
 # ask for a bigger VM, another kernel or other devices.
 enable_annotations = []
 default_memory = {{ kata_node_default_memory_mb }}
+
+# Pass extended attributes through virtio-fs. Without this the container's
+# root filesystem loses file capabilities in the VM, and newuidmap in the
+# rootless dind image runs with none ("newuidmap: Could not set caps").
+# announce_submounts is the shipped value, kept.
+virtio_fs_extra_args = ["-o", "announce_submounts", "--xattr"]
+
+[runtime]
+# emptyDirs as a block device formatted inside the VM, not a virtio-fs
+# share of a node directory: overlayfs (Docker's storage) can't use
+# virtio-fs as its upper directory ("err: invalid argument"). Not
+# encrypted: the disk never leaves the node, and encryption costs CPU.
+emptydir_mode = "{{ kata_node_emptydir_mode }}"
