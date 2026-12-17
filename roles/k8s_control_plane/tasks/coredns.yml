@@ -49,3 +49,82 @@
         labelSelector:
           matchLabels:
             k8s-app: kube-dns
+
+# Names that pods should reach through the gateway's ClusterIP Service rather
+# than its LAN LoadBalancer address. Upstream DNS answers these with the LAN
+# address; Cilium runs without kube-proxy replacement, so an egress
+# NetworkPolicy would see that private address, not the gateway pods. With the
+# rewrite, a policy can allow the gateway by label (homelab-infra#293). TLS is
+# unchanged: clients still send the original name as SNI. See README "CoreDNS
+# Registry Rewrite".
+#
+# The block is kept between markers in the kubeadm-owned Corefile, after
+# `errors` in the `.:53` server block. `kubeadm upgrade apply` may migrate the
+# Corefile, so this runs again from the upgrade playbook, like the spread
+# above. CoreDNS's `reload` plugin picks up the change within a minute or so,
+# with no restart.
+- name: Read the CoreDNS ConfigMap
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system
+    get configmap coredns -o json
+  register: k8s_control_plane_coredns_configmap
+  changed_when: false
+  check_mode: false
+
+- name: Work out the Corefile with the gateway rewrites
+  ansible.builtin.set_fact:
+    k8s_control_plane_corefile_current: "{{ k8s_control_plane_corefile_current_value }}"
+    k8s_control_plane_corefile_desired: >-
+      {{ (k8s_control_plane_corefile_current_value
+          | regex_replace('(?ms)^    # BEGIN homelab gateway rewrites.*?^    # END homelab gateway rewrites\n', ''))
+         | replace(k8s_control_plane_corefile_anchor, k8s_control_plane_corefile_anchor ~ k8s_control_plane_corefile_block, 1) }}
+  vars:
+    k8s_control_plane_corefile_current_value: "{{ (k8s_control_plane_coredns_configmap.stdout | from_json).data.Corefile }}"
+    k8s_control_plane_corefile_anchor: ".:53 {\n    errors\n"
+    k8s_control_plane_coredns_gateway_service: nginx-gateway-nginx.gateway.svc.cluster.local
+    k8s_control_plane_coredns_gateway_names:
+      - registry.jordanthomas.site
+    k8s_control_plane_corefile_block: |2
+          # BEGIN homelab gateway rewrites (bootstrap-device, roles/k8s_control_plane/tasks/coredns.yml)
+      {% for name in k8s_control_plane_coredns_gateway_names %}
+          rewrite stop {
+              name exact {{ name }} {{ k8s_control_plane_coredns_gateway_service }}
+              answer auto
+          }
+      {% endfor %}
+          # END homelab gateway rewrites
+
+- name: Check the Corefile has the block kubeadm writes
+  ansible.builtin.assert:
+    that:
+      - "'# BEGIN homelab gateway rewrites' in k8s_control_plane_corefile_desired"
+    fail_msg: >-
+      The CoreDNS Corefile no longer starts with ".:53 {" then "errors", so
+      the gateway rewrites have nowhere to go. Check its layout after the
+      kubeadm upgrade and update the anchor in this task.
+    quiet: true
+
+- name: Show the Corefile change
+  ansible.builtin.debug:
+    msg: "{{ k8s_control_plane_corefile_desired.splitlines() }}"
+  when: k8s_control_plane_corefile_desired != k8s_control_plane_corefile_current
+
+- name: Add the gateway rewrites to the Corefile
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig=/etc/kubernetes/admin.conf
+      - -n
+      - kube-system
+      - patch
+      - configmap
+      - coredns
+      - --type=merge
+      - -p
+      - "{{ {'data': {'Corefile': k8s_control_plane_corefile_desired}} | to_json }}"
+  changed_when: true
+  when: k8s_control_plane_corefile_desired != k8s_control_plane_corefile_current
