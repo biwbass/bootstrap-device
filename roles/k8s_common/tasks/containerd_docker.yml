@@ -110,6 +110,18 @@
     signed_by: /etc/apt/keyrings/docker.asc
   register: k8s_common_docker_repo
 
+# The Pis had Docker installed from this same repo before they joined the
+# cluster, through a one-line docker.list with the same key. Left in place it
+# lists the repo twice next to docker.sources, and apt warns on every update.
+# The leftover Docker CLI packages (docker-ce-cli, buildx, compose) keep
+# getting updates through docker.sources.
+- name: Remove the legacy docker.list
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/docker.list
+    state: absent
+
 # A pin bump on a node that already has containerd.io fails here with "Held
 # packages were changed": unhold first (README). That is the guard working,
 # as for the Kubernetes packages; do not add allow_change_held_packages.

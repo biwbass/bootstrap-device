@@ -1328,6 +1328,11 @@ Kubernetes. Expect it, and don't "fix" it by moving the Ubuntu nodes.
   switch and its rollback both get a fresh config. The usual edits
   (`SystemdCgroup`, CNI `bin_dir`, `config_path`) then run as on any node.
 - **`os-patch.yml` leaves it alone,** because the package is held.
+- **The old `docker.list` goes.** The Pis had Docker from this same repo
+  before they joined the cluster, through a one-line
+  `/etc/apt/sources.list.d/docker.list`. On opted-in nodes the role removes
+  it, since `docker.sources` replaces it, so apt doesn't list the repo twice.
+  The leftover Docker CLI packages keep updating through `docker.sources`.
 
 ### Switching a node to containerd.io
 
