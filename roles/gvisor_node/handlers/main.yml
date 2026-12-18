@@ -1,0 +1,19 @@
+---
+# Restarting containerd leaves running containers alone (the shims keep
+# them), as it does when k8s_common restarts it.
+- name: Restart containerd for the gVisor runtime
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.systemd_service:
+    name: containerd
+    state: restarted
+
+# Never reboots by itself: that takes the node's pods down, so it is drained
+# by hand first.
+- name: Remind about the reboot the 4K kernel needs
+  ansible.builtin.debug:
+    msg: >-
+      /boot/firmware/config.txt now boots kernel8.img (4K pages) and takes
+      effect at the next boot. Drain {{ inventory_hostname }}, reboot it,
+      uncordon it, then run this again: the node is labelled for gVisor only
+      once it runs with 4K pages.

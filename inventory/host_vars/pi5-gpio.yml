@@ -15,3 +15,8 @@ k8s_common_containerd_from_docker: true
 # ml follows once the boot tests pass. See README "Kata Containers" and
 # biwbass/bootstrap-device#123.
 kata_node_enabled: true
+
+# gVisor (roles/gvisor_node): sandboxed CI runner pods, as a lighter
+# alternative to Kata. Switches gpio to the 4K-page kernel, which needs a
+# drained reboot. See README "gVisor" and biwbass/homelab-infra#388.
+gvisor_node_enabled: true

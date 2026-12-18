@@ -37,6 +37,14 @@
     - role: kata_node
       when: kata_node_enabled | default(false)
 
+# gVisor, for sandboxed CI runner pods. Only on hosts that set
+# gvisor_node_enabled in host_vars. biwbass/homelab-infra#388.
+- name: Install gVisor on the Pi workers
+  hosts: raspberry_pi
+  roles:
+    - role: gvisor_node
+      when: gvisor_node_enabled | default(false)
+
 - name: Initial machine setup
   hosts: workers
 

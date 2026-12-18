@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+#
+# The gVisor runtime (runsc), as a containerd 2.x drop-in. containerd's
+# generated config.toml (owned by roles/k8s_common/tasks/containerd.yml)
+# already carries imports = ['/etc/containerd/conf.d/*.toml'], so this file
+# is merged in without touching config.toml.
+#
+# Not the default runtime. Pods select it with the `gvisor` RuntimeClass
+# (homelab-infra), whose handler is the runtime name below.
+version = 3
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+  runtime_type = 'io.containerd.runsc.v1'
+  # A privileged container in a gVisor pod gets the sandbox's devices, not
+  # the node's. Without this every host device would be passed in, ml's
+  # /dev/hailo0 included.
+  privileged_without_host_devices = true
+
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc.options]
+    TypeUrl = 'io.containerd.runsc.v1.options'
+    ConfigPath = '/etc/containerd/runsc.toml'

@@ -16,6 +16,7 @@ This project bootstraps a kubeadm-based Kubernetes cluster across a control-plan
 - **Oh-My-ZSH**: Popular ZSH shell framework for enhanced terminal experience (control plane + workers)
 - **Machine Learning**: Additional ML-related tooling and setup for designated worker(s)
 - **Kata Containers**: a VM per pod for CI runners on the Pi workers that opt in — see [Kata Containers](#kata-containers)
+- **gVisor**: a user-space kernel per pod for CI runners on the Pi workers that opt in — see [gVisor](#gvisor)
 - **CI Disk**: a separate NVMe drive on gpio for CI scratch space, so Docker-in-Docker jobs stay off the USB SSD — see [CI Disk](#ci-disk)
 - **MLX Inference Host**: `mlx-openai-server` on an Apple-Silicon Mac (`pi.dev`), run as a launchd daemon and serving an OpenAI-compatible API to the cluster — see [MLX Inference Host](#mlx-inference-host-pidev)
 
@@ -1419,8 +1420,8 @@ What the role does:
 - **Label:** labels the Node `homelab/kata=true`, which the RuntimeClass
   selects on.
 
-Why QEMU with runtime-rs: the Pis run the 16K-page kernel, which gVisor
-doesn't support. Kata's Firecracker path needs a devmapper thin pool, and
+Why QEMU with runtime-rs: the Pis run the 16K-page kernel by default, which
+gVisor doesn't support (see [gVisor](#gvisor) for the 4K-kernel route). Kata's Firecracker path needs a devmapper thin pool, and
 its arm64 bundle ships no Firecracker binary. QEMU with the runtime-rs shim
 is known to work on a Pi 5 with this kernel.
 
@@ -1434,6 +1435,59 @@ checksum from GitHub's digest for the asset:
 
 ```bash
 gh api repos/kata-containers/kata-containers/releases/tags/<version> --jq '.assets[]|select(.name|endswith("-arm64.tar.zst"))|"\(.name) \(.digest)"'
+```
+
+## gVisor
+
+`roles/gvisor_node` installs [gVisor](https://gvisor.dev) (`runsc`) on Pi
+workers that set `gvisor_node_enabled: true` in their host vars (gpio for
+now). Pods that ask for the `gvisor` RuntimeClass (in homelab-infra) run on
+gVisor's user-space kernel, so a kernel exploit in a CI job hits gVisor, not
+the node's kernel. Unlike Kata there is no VM with a fixed memory size: a
+sandbox uses what its job uses, and the node can reclaim it. Being tested as
+a lighter alternative to Kata in biwbass/homelab-infra#388.
+
+What the role does:
+
+- **Kernel:** sets `kernel=kernel8.img` in `/boot/firmware/config.txt`. The
+  Pi 5's default kernel (`kernel_2712.img`) uses 16K pages, and runsc can't
+  start sandboxes on 16K-page arm64 hosts (google/gvisor#18503).
+  `kernel8.img` is the generic arm64 kernel with 4K pages, from the same
+  `linux-image-rpi-v8` package, and is a little slower. The change takes
+  effect at the next boot; the role never reboots a node.
+- **Install:** downloads the pinned release tarball (`gvisor_version` and its
+  sha512 in `inventory/group_vars/all.yml`) and unpacks `runsc`,
+  `containerd-shim-runsc-v1` and `gvisor-bin/` into `/usr/local/bin`, as
+  gVisor's install docs do. A marker file per version makes reruns do
+  nothing.
+- **containerd:** adds the `runsc` runtime in
+  `/etc/containerd/conf.d/50-gvisor.toml`, with runsc's flags in
+  `/etc/containerd/runsc.toml` (`gvisor_node_runsc_flags`: raw and packet
+  sockets inside the sandbox, which Docker in gVisor needs). Restarts
+  containerd; running containers keep running.
+- **Label:** labels the Node `homelab/gvisor=true`, which the RuntimeClass
+  selects on, but only once the node runs the 4K kernel. On a 16K kernel the
+  label is removed.
+
+First run on a node, then the reboot:
+
+```bash
+ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio --check --diff
+ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio
+kubectl drain gpio.k8s.internal --ignore-daemonsets --delete-emptydir-data
+# reboot the node, wait for it to be Ready, then:
+kubectl uncordon gpio.k8s.internal
+ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio
+```
+
+The second run labels the node. Check the kernel with `getconf PAGESIZE`
+(4096).
+
+**Bumping `gvisor_version`:** releases are named by date. Drain the node
+first, and take the checksum from the release:
+
+```bash
+curl -fsSL https://storage.googleapis.com/gvisor/releases/release/<version>/aarch64/gvisor.tar.zstd.sha512
 ```
 
 ## Container Registry Mirrors

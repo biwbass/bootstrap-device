@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+#
+# Options for containerd-shim-runsc-v1, read through the ConfigPath in
+# /etc/containerd/conf.d/50-gvisor.toml. Each `key = "value"` under
+# [runsc_config] is passed to runsc as --key=value.
+
+[runsc_config]
+{% for flag, value in gvisor_node_runsc_flags | dictsort %}
+  {{ flag }} = "{{ value }}"
+{% endfor %}
