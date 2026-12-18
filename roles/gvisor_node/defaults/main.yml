@@ -1,0 +1,21 @@
+---
+# gVisor on the Pi workers, for sandboxed CI runner pods
+# (biwbass/homelab-infra#388). The version and checksum are pinned in
+# inventory/group_vars/all.yml (gvisor_version, gvisor_arm64_sha512).
+
+# Off unless a host sets it in host_vars: the role does nothing elsewhere.
+gvisor_node_enabled: false
+
+# Where the release unpacks. runsc looks for gvisor-bin/ next to its own
+# binary, and containerd finds containerd-shim-runsc-v1 on its PATH, so both
+# stay where gVisor's install docs put them.
+gvisor_node_bin_dir: /usr/local/bin
+
+# Flags passed to every runsc sandbox, as runsc.toml's [runsc_config]
+# (`key = "value"` becomes `--key=value`). Both are what Docker inside the
+# sandbox needs (https://gvisor.dev/docs/tutorials/docker-in-gvisor/): raw
+# sockets for its networking, and packet-socket writes since Docker 28. They
+# apply inside the sandbox only and grant nothing on the host.
+gvisor_node_runsc_flags:
+  net-raw: "true"
+  allow-packet-socket-write: "true"

@@ -43,6 +43,14 @@ docker_apt_key_fingerprint: "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 kata_version: "4.4.0"
 kata_static_arm64_sha256: "9dd4407d4b756858fe9ce33322a605f5a932743839a8ec47108e8513dcc3aaa3"
 
+# gVisor (roles/gvisor_node), on hosts that set gvisor_node_enabled. Releases
+# are named by date. The checksum is the published
+# gvisor.tar.zstd.sha512 for the aarch64 tarball:
+#   curl -fsSL https://storage.googleapis.com/gvisor/releases/release/<version>/aarch64/gvisor.tar.zstd.sha512
+# Drain the node before a bump (README "gVisor").
+gvisor_version: "20261214"
+gvisor_arm64_sha512: "f0432ea1927fa0a5bddb76678280c3d442cd52df64d22d6f5d5c19ba7945ac9d94e79d3047c349949e1e9d5bbf445006f0e7706cde395f3998b37e6d483becf3"
+
 # Longhorn (see playbooks/longhorn-prereqs.yml). Storage is deliberately kept
 # off the control plane: it is a 7 GB VM on a 64 GB virtual disk, against
 # 400-860 GB of SSD on the two Pis, so hosting replicas there would fill the

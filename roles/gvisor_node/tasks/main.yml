@@ -1,0 +1,213 @@
+---
+# gVisor (runsc) from the pinned release tarball, as a containerd runtime for
+# sandboxed CI runner pods. Runs after k8s_common (containerd 2.x) and
+# k8s_worker (the Node is registered). README "gVisor";
+# biwbass/homelab-infra#388.
+
+- name: Assert this is an arm64 host
+  ansible.builtin.assert:
+    that:
+      - ansible_architecture == 'aarch64'
+    fail_msg: gvisor_node installs the arm64 gVisor release only.
+    quiet: true
+
+# runsc can't start sandboxes on a 16K-page arm64 kernel, the Pi 5's default
+# (kernel_2712.img): google/gvisor#18503. kernel8.img, the generic arm64
+# kernel with 4K pages, ships in the same linux-image-rpi-v8 package and is
+# already in /boot/firmware. The firmware reads this at the next boot, and the
+# play never reboots a node.
+- name: Boot the 4K-page kernel
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.lineinfile:
+    path: /boot/firmware/config.txt
+    regexp: '^kernel='
+    line: kernel=kernel8.img
+    insertafter: '^\[all\]$'
+  notify: Remind about the reboot the 4K kernel needs
+
+- name: Install zstd, for the release tarball
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.apt:
+    name: zstd
+    state: present
+
+# One marker per version: present means this version is fully unpacked, so a
+# rerun downloads nothing, and a version bump reinstalls.
+- name: Check which gVisor version is installed
+  ansible.builtin.stat:
+    path: "{{ gvisor_node_bin_dir }}/gvisor-bin/.version-{{ gvisor_version }}"
+  register: gvisor_node_marker
+
+# Running sandboxes keep their own runsc process, so replacing the binaries
+# doesn't stop them, but drain the node before a bump anyway so no new
+# sandbox starts half-way (README "gVisor").
+- name: Install the gVisor release
+  when: not gvisor_node_marker.stat.exists
+  become: true
+  become_method: ansible.builtin.sudo
+  block:
+    - name: Download the gVisor release
+      ansible.builtin.get_url:
+        url: "https://storage.googleapis.com/gvisor/releases/release/{{ gvisor_version }}/aarch64/gvisor.tar.zstd"
+        dest: "/var/cache/gvisor-{{ gvisor_version }}-aarch64.tar.zstd"
+        checksum: "sha512:{{ gvisor_arm64_sha512 }}"
+        mode: "0644"
+      register: gvisor_node_download
+      until: gvisor_node_download is succeeded
+      retries: 3
+      delay: 15
+
+    # So sidecar binaries a new release dropped don't linger.
+    - name: Remove the previous gvisor-bin directory
+      ansible.builtin.file:
+        path: "{{ gvisor_node_bin_dir }}/gvisor-bin"
+        state: absent
+
+    # runsc, containerd-shim-runsc-v1 and gvisor-bin/, as the install docs
+    # unpack them.
+    - name: Unpack the gVisor release  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: >-
+          tar --zstd -xf /var/cache/gvisor-{{ gvisor_version }}-aarch64.tar.zstd
+          -C {{ gvisor_node_bin_dir }} --no-same-owner
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Mark this version as installed
+      ansible.builtin.file:
+        path: "{{ gvisor_node_bin_dir }}/gvisor-bin/.version-{{ gvisor_version }}"
+        state: touch
+        mode: "0644"
+        modification_time: preserve
+        access_time: preserve
+      when: not ansible_check_mode
+
+    - name: Remove the downloaded tarball
+      ansible.builtin.file:
+        path: "/var/cache/gvisor-{{ gvisor_version }}-aarch64.tar.zstd"
+        state: absent
+
+- name: Write runsc's options for the containerd shim
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.template:
+    src: runsc.toml.j2
+    dest: /etc/containerd/runsc.toml
+    owner: root
+    group: root
+    mode: "0644"
+
+# The drop-in only takes effect if config.toml imports it. containerd 2.x's
+# `containerd config default` already emits that line, and k8s_common never
+# edits it, so this asserts instead of editing a file this role does not own.
+- name: Read containerd's main config
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.slurp:
+    src: /etc/containerd/config.toml
+  register: gvisor_node_containerd_config
+
+- name: Assert containerd imports the conf.d drop-ins
+  ansible.builtin.assert:
+    that:
+      - >-
+        (gvisor_node_containerd_config.content | b64decode)
+        is search("(?m)^imports\s*=\s*\[[^\]]*['\"]/etc/containerd/conf\.d/\*\.toml['\"]")
+    fail_msg: >-
+      /etc/containerd/config.toml has no imports entry for
+      /etc/containerd/conf.d/*.toml, so the gVisor runtime drop-in would be
+      ignored. Fix it in roles/k8s_common/tasks/containerd.yml (which owns that
+      file), not by hand.
+    quiet: true
+
+- name: Ensure the containerd drop-in directory exists
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: /etc/containerd/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Add the gVisor runtime to containerd as a drop-in
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.template:
+    src: 50-gvisor.toml.j2
+    dest: /etc/containerd/conf.d/50-gvisor.toml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart containerd for the gVisor runtime
+
+- name: Apply the containerd change before checking it
+  ansible.builtin.meta: flush_handlers
+
+# Proves containerd merged the drop-in, rather than trusting the file is
+# there: a drop-in that fails to parse or merge is ignored with only a log
+# line.
+- name: Read containerd's merged configuration
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: containerd config dump
+  register: gvisor_node_containerd_dump
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert containerd has the runsc runtime
+  ansible.builtin.assert:
+    that:
+      - gvisor_node_containerd_dump.stdout is search("runtimes\.runsc\.options\]")
+      - gvisor_node_containerd_dump.stdout is search("io\.containerd\.runsc\.v1")
+    fail_msg: >-
+      containerd's merged config has no runsc runtime. Check
+      `journalctl -u containerd` for an error about
+      /etc/containerd/conf.d/50-gvisor.toml.
+    quiet: true
+  when: not ansible_check_mode
+
+# The running kernel's page size, not config.txt: the 4K kernel only counts
+# once the node has rebooted into it.
+- name: Read the running kernel's page size
+  ansible.builtin.command: getconf PAGESIZE
+  register: gvisor_node_pagesize
+  changed_when: false
+  check_mode: false
+
+# The gvisor RuntimeClass (homelab-infra) selects nodes by this label, so a
+# gVisor pod can't land on a node that can't run it: no label until the node
+# runs the 4K kernel, and the label comes off if it goes back to 16K. Set
+# through the API from the control plane, as roles/kata_node does.
+- name: Label the node homelab/gvisor=true
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} homelab/gvisor=true --overwrite
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  register: gvisor_node_label
+  # kubectl prints "node/<name> not labeled" when the label is already set.
+  changed_when: "'not labeled' not in gvisor_node_label.stdout"
+  when:
+    - not ansible_check_mode
+    - gvisor_node_pagesize.stdout | trim == '4096'
+
+- name: Remove the gVisor label while the node runs a 16K-page kernel
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} homelab/gvisor-
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  register: gvisor_node_unlabel
+  # With no label to remove, kubectl prints "not labeled" (and a "not found"
+  # warning) and exits 0.
+  changed_when: >-
+    'not labeled' not in gvisor_node_unlabel.stdout
+    and 'not found' not in (gvisor_node_unlabel.stdout + gvisor_node_unlabel.stderr)
+  when:
+    - not ansible_check_mode
+    - gvisor_node_pagesize.stdout | trim != '4096'
