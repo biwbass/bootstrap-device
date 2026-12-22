@@ -1440,12 +1440,17 @@ gh api repos/kata-containers/kata-containers/releases/tags/<version> --jq '.asse
 ## gVisor
 
 `roles/gvisor_node` installs [gVisor](https://gvisor.dev) (`runsc`) on Pi
-workers that set `gvisor_node_enabled: true` in their host vars (gpio for
-now). Pods that ask for the `gvisor` RuntimeClass (in homelab-infra) run on
+workers that set `gvisor_node_enabled: true` in their host vars (none today).
+Pods that ask for the `gvisor` RuntimeClass (in homelab-infra) run on
 gVisor's user-space kernel, so a kernel exploit in a CI job hits gVisor, not
 the node's kernel. Unlike Kata there is no VM with a fixed memory size: a
-sandbox uses what its job uses, and the node can reclaim it. Being tested as
-a lighter alternative to Kata in biwbass/homelab-infra#388.
+sandbox uses what its job uses, and the node can reclaim it.
+
+**Paused** (biwbass/homelab-infra#388): the 4K-page kernel it needs has
+39-bit virtual addresses, and Cilium's Envoy assumes 48, so `cilium-envoy`
+crash-loops on it (`MmapAligned() failed`). Labelling the node
+`cilium.io/no-schedule=true` keeps Envoy off it, at the cost of Cilium's L7
+policies, Ingress and Gateway API there. The role doesn't set that label.
 
 What the role does:
 
@@ -1482,6 +1487,23 @@ ansible-playbook -i inventory/hosts.yml main.yml --limit pi5-gpio
 
 The second run labels the node. Check the kernel with `getconf PAGESIZE`
 (4096).
+
+**Rolling back.** Turning the role off undoes nothing on the node. To return
+to the 16K kernel, set `gvisor_node_enabled: false` first, so a later run
+doesn't bring the 4K setting back, then:
+
+```bash
+kubectl drain gpio.k8s.internal --ignore-daemonsets --delete-emptydir-data
+# on the node:
+sudo sed -i '/^kernel=kernel8.img$/d' /boot/firmware/config.txt
+sudo reboot
+# once it is Ready again, check `getconf PAGESIZE` prints 16384, then:
+kubectl label node gpio.k8s.internal homelab/gvisor- cilium.io/no-schedule-
+kubectl uncordon gpio.k8s.internal
+```
+
+Remove the labels only after the reboot: Envoy can't start on the 4K kernel.
+runsc and its containerd runtime stay installed, unused.
 
 **Bumping `gvisor_version`:** releases are named by date. Drain the node
 first, and take the checksum from the release:
