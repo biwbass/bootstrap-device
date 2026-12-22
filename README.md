@@ -1468,6 +1468,20 @@ What the role does:
 - **Label:** labels the Node `homelab/gvisor=true`, which the RuntimeClass
   selects on, but only once the node runs the 4K kernel. On a 16K kernel the
   label is removed.
+- **No Cilium Envoy:** also labels the Node `cilium.io/no-schedule=true` on
+  the 4K kernel, which keeps the `cilium-envoy` DaemonSet off it. That kernel
+  has 39-bit virtual addresses and Envoy's allocator assumes 48, so Envoy
+  crash-loops there (`MmapAligned() failed`). The Cilium agent and pod
+  networking are unaffected, but Cilium's L7 policies, Ingress and Gateway
+  API won't work for that node (none are in use). Removed on a 16K kernel.
+
+To go back to the 16K kernel, set `gvisor_node_enabled: false`, delete
+`kernel=kernel8.img` from `/boot/firmware/config.txt`, reboot the drained
+node, and remove both labels by hand, since the role no longer runs there:
+
+```bash
+kubectl label node gpio.k8s.internal homelab/gvisor- cilium.io/no-schedule-
+```
 
 First run on a node, then the reboot:
 

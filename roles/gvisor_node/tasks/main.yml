@@ -177,6 +177,25 @@
   changed_when: false
   check_mode: false
 
+# Cilium's Envoy can't run on the 4K kernel: it has 39-bit virtual addresses,
+# and Envoy's allocator (TCMalloc) assumes 48, so it crash-loops with
+# "MmapAligned() failed". The cilium-envoy DaemonSet skips nodes with this
+# label; the Cilium agent ignores it. Pods on this node then can't use
+# Cilium's L7 policies, Ingress or Gateway API, none of which are in use.
+- name: Keep Cilium's Envoy off the node while it runs the 4K kernel
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.command: >
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} cilium.io/no-schedule=true --overwrite
+  delegate_to: "{{ groups['control_plane'][0] }}"
+  register: gvisor_node_no_envoy
+  # kubectl prints "node/<name> not labeled" when the label is already set.
+  changed_when: "'not labeled' not in gvisor_node_no_envoy.stdout"
+  when:
+    - not ansible_check_mode
+    - gvisor_node_pagesize.stdout | trim == '4096'
+
 # The gvisor RuntimeClass (homelab-infra) selects nodes by this label, so a
 # gVisor pod can't land on a node that can't run it: no label until the node
 # runs the 4K kernel, and the label comes off if it goes back to 16K. Set
@@ -195,19 +214,18 @@
     - not ansible_check_mode
     - gvisor_node_pagesize.stdout | trim == '4096'
 
-- name: Remove the gVisor label while the node runs a 16K-page kernel
+# Both labels, so Envoy comes back along with the 16K kernel.
+- name: Remove the 4K-kernel labels while the node runs a 16K-page kernel
   become: true
   become_method: ansible.builtin.sudo
   ansible.builtin.command: >
     kubectl --kubeconfig=/etc/kubernetes/admin.conf label node
-    {{ k8s_node_name | default(ansible_facts['nodename']) }} homelab/gvisor-
+    {{ k8s_node_name | default(ansible_facts['nodename']) }} homelab/gvisor- cilium.io/no-schedule-
   delegate_to: "{{ groups['control_plane'][0] }}"
   register: gvisor_node_unlabel
-  # With no label to remove, kubectl prints "not labeled" (and a "not found"
-  # warning) and exits 0.
-  changed_when: >-
-    'not labeled' not in gvisor_node_unlabel.stdout
-    and 'not found' not in (gvisor_node_unlabel.stdout + gvisor_node_unlabel.stderr)
+  # With no label to remove, kubectl prints "not labeled" and exits 0. A
+  # "not found" warning alone isn't enough: one label may still be removed.
+  changed_when: "'not labeled' not in gvisor_node_unlabel.stdout"
   when:
     - not ansible_check_mode
     - gvisor_node_pagesize.stdout | trim != '4096'
