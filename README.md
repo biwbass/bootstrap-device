@@ -1071,6 +1071,41 @@ To check it from a pod (the answer should be the Service's ClusterIP):
 kubectl run dnscheck --rm -it --restart=Never --image=busybox:1.37 -- nslookup registry.jordanthomas.site
 ```
 
+## Dell Worker
+
+`dell-worker` (`dell.k8s.internal`) is a Dell Latitude 7400 laptop: amd64, 16 GB,
+Ubuntu 26.04, wired through a USB Ethernet adapter. It is meant for the
+monitoring stack, to take load off the Pis. The hand steps (BIOS, network,
+installing Ubuntu) are in issue #130.
+
+Once `uname -n` on it prints exactly `dell.k8s.internal`:
+
+```bash
+# 1. Only if sudo asks for a password
+ansible-playbook -i inventory/hosts.yml playbooks/passwordless-sudo.yml -K --limit dell-worker
+
+# 2. Prepare it and join it
+ansible-playbook -i inventory/hosts.yml main.yml --limit dell-worker
+
+# 3. After it has joined
+ansible-playbook -i inventory/hosts.yml playbooks/kubelet-reservations.yml --limit dell-worker
+ansible-playbook -i inventory/hosts.yml playbooks/longhorn-prereqs.yml --limit 'dell-worker:control_plane'
+```
+
+- **It joins tainted,** with `dedicated=setup:NoSchedule`
+  (`inventory/host_vars/dell-worker.yml`), so ordinary pods stay off until their
+  images are known to have an amd64 build. Longhorn's pods don't tolerate the
+  taint either, so nothing with a Longhorn volume can run there until it is off.
+- **It stores no Longhorn data** for now (`longhorn_non_storage_nodes`).
+- **It never sleeps,** and ignores its lid (`playbooks/laptop.yml`).
+
+When the images are checked, delete `kubelet_register_taints` from its host_vars,
+run `kubelet-reservations.yml` again, and take the taint off:
+
+```bash
+kubectl taint node dell.k8s.internal dedicated=setup:NoSchedule-
+```
+
 ## Kubelet Resource Reservations
 
 The control plane global-OOM'd and the kernel killed `cilium-operator`:
@@ -1316,6 +1351,7 @@ Each node runs its distribution's `containerd` package, except where
 |---|---|---|
 | control plane (Ubuntu 26.04) | Ubuntu `containerd` | 2.2.2 |
 | `gpu-worker` (Ubuntu 24.04) | Ubuntu `containerd` | 2.2.1 |
+| `dell-worker` (Ubuntu 26.04) | Ubuntu `containerd` | 2.2.2 |
 | `pi5-gpio` (Debian trixie) | Docker `containerd.io` | `containerd_package_version` (2.4.x) |
 | `pi5-ml` (Debian trixie) | Docker `containerd.io` | `containerd_package_version` (2.4.x) |
 
@@ -2139,7 +2175,7 @@ been rehearsed.
 ├── main.yml                      # Main playbook orchestrating all configurations
 ├── requirements.yml              # Ansible collection dependencies
 ├── inventory/
-│   ├── hosts.yml                 # control_plane / workers (raspberry_pi, gpu) / ml / inference groups
+│   ├── hosts.yml                 # control_plane / workers (raspberry_pi, gpu, laptop) / ml / inference groups
 │   ├── group_vars/               # cluster-wide + per-group version pins, VIP, CIDR
 │   ├── host_vars/                # per-worker vars (e.g. ML workload labeling)
 │   └── vault/                    # ansible-vault-encrypted secrets, passed explicitly (not auto-loaded; gitignored by default, encrypted files committed with git add -f)
@@ -2156,6 +2192,7 @@ been rehearsed.
     ├── claude-readonly-access.yml # Read-only SSH user + view-only kubeconfig for Claude Code
     ├── raspberry-pi-motd.yml     # Raspberry Pi worker MOTD
     ├── control-plane-motd.yml    # Control-plane MOTD
+    ├── laptop.yml                # Laptops as servers: ignore the lid, never sleep
     ├── oh-my-zsh.yml            # ZSH shell setup
     ├── machine-learning.yml      # ML tools and libraries
     ├── mlx-inference.yml         # mlx-openai-server on pi.dev as a launchd daemon (run on demand, not via main.yml)

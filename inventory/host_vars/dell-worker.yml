@@ -1,0 +1,11 @@
+---
+# The name this node registers under. It can't change after the join, so
+# roles/k8s_worker refuses to join unless the hostname already equals this.
+k8s_node_name: dell.k8s.internal
+
+# Keeps ordinary pods off until every image that could land here is known to
+# have an amd64 build. How it works: inventory/group_vars/gpu.yml. Registration
+# only, so taking it off later is `kubectl taint` by hand as well as deleting
+# it here.
+kubelet_register_taints:
+  - dedicated=setup:NoSchedule
