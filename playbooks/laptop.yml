@@ -1,0 +1,47 @@
+# Keeps a laptop running as a server: closing the lid does nothing, and it
+# never sleeps. Otherwise the node drops out of the cluster when the lid closes.
+#
+#   ansible-playbook -i inventory/hosts.yml playbooks/laptop.yml
+- name: Keep laptops awake
+  hosts: laptop
+  become: true
+  become_method: ansible.builtin.sudo
+
+  tasks:
+    - name: Create the logind drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/logind.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ignore the lid
+      ansible.builtin.copy:
+        dest: /etc/systemd/logind.conf.d/lid.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Login]
+          HandleLidSwitch=ignore
+          HandleLidSwitchExternalPower=ignore
+          HandleLidSwitchDocked=ignore
+      notify: Reload logind
+
+    # Masked, so nothing else can suspend it either.
+    - name: Mask the sleep targets
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        masked: true
+      loop:
+        - sleep.target
+        - suspend.target
+        - hibernate.target
+        - hybrid-sleep.target
+
+  handlers:
+    - name: Reload logind
+      ansible.builtin.systemd_service:
+        name: systemd-logind
+        state: reloaded

@@ -6,6 +6,9 @@
 - name: Include Control-Plane MOTD.
   ansible.builtin.import_playbook: playbooks/control-plane-motd.yml
 
+- name: Include Laptop.
+  ansible.builtin.import_playbook: playbooks/laptop.yml
+
 - name: Bootstrap Kubernetes prerequisites
   hosts: control_plane:workers
   roles:
