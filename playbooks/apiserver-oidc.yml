@@ -1,23 +1,25 @@
-# Makes kube-apiserver trust Dex as an OIDC issuer, so a Dex ID token is a
-# valid bearer token. Headlamp (and any other OIDC client of Dex that registers
-# the same client id) forwards the signed-in user's token to the apiserver;
-# without these flags the apiserver answers 401 and Headlamp hangs on its
-# "Redirecting to main page" screen.
+# Makes kube-apiserver accept sign-in tokens from the issuers in
+# apiserver_oidc_issuers (inventory/group_vars/control_plane/vars.yml), so that
+# Headlamp and kubectl act as the person who signed in. Without it the apiserver
+# answers 401 and Headlamp hangs on its "Redirecting to main page" screen.
 #
 # Authorization is separate and lives in homelab-infra
 # (apps/headlamp/manifests: a ClusterRoleBinding granting the kube-admins group).
 #
-# Run on demand, NOT in main.yml -- it restarts kube-apiserver:
+# Run on demand, NOT in main.yml:
 #
 #   ansible-playbook -i inventory/hosts.yml playbooks/apiserver-oidc.yml
 #
-# Single control plane, so the restart is a brief full API outage (~15-30s).
-# Take an etcd snapshot first if it has been a while: /usr/local/sbin/etcd-snapshot
-# (see playbooks/etcd-snapshot-backup.yml).
+# The first run restarts kube-apiserver. Single control plane, so that is a brief
+# full API outage (~15-30s). Take an etcd snapshot first if it has been a while:
+# /usr/local/sbin/etcd-snapshot (see playbooks/etcd-snapshot-backup.yml). Later
+# changes to the issuers need no restart: the apiserver re-reads the file.
+#
+# Going back is in the README, "Signing in to the Kubernetes API".
 #
 # Safe to re-run. `kubeadm upgrade` regenerates the apiserver manifest and drops
-# these flags; playbooks/tasks/upgrade-node.yml re-applies them.
-- name: Configure kube-apiserver to accept Dex OIDC tokens
+# the flag; playbooks/tasks/upgrade-node.yml puts it back.
+- name: Configure whose sign-in tokens kube-apiserver accepts
   hosts: control_plane
 
   tasks:
@@ -43,68 +45,109 @@
         update_cache: true
         cache_valid_time: 3600
 
-    # The apiserver fetches the issuer's discovery document lazily, so a wrong
-    # URL does not stop it starting -- it just 401s every OIDC token. Catch the
-    # common failure (this host cannot resolve/reach Dex) before restarting.
-    - name: Check the Dex discovery document is reachable from the control plane
+    # The apiserver fetches each issuer's discovery document lazily, so a wrong
+    # URL does not stop it starting -- it just 401s that issuer's tokens. Catch
+    # the common failure (this host cannot resolve/reach it) before restarting.
+    - name: Check each issuer's discovery document is reachable from the control plane
       ansible.builtin.uri:
-        url: "{{ apiserver_oidc_issuer_url }}/.well-known/openid-configuration"
+        url: "{{ item.url | regex_replace('/$', '') }}/.well-known/openid-configuration"
         return_content: true
+      # Only reads, and the next task needs its answer in --check too.
+      check_mode: false
+      loop: "{{ apiserver_oidc_issuers }}"
+      loop_control:
+        label: "{{ item.url }}"
       register: apiserver_oidc_discovery
 
-    - name: Assert the discovery document names the same issuer
+    - name: Assert each discovery document names the same issuer
       ansible.builtin.assert:
         that:
-          - apiserver_oidc_discovery.json.issuer == apiserver_oidc_issuer_url
+          - item.json.issuer == item.item.url
         fail_msg: >-
-          Dex reports issuer {{ apiserver_oidc_discovery.json.issuer }}, not
-          {{ apiserver_oidc_issuer_url }}. The apiserver compares these exactly
-          and would reject every token.
+          The issuer calls itself {{ item.json.issuer }}, not {{ item.item.url }}.
+          The apiserver compares these exactly and would reject every token.
         quiet: true
+      loop: "{{ apiserver_oidc_discovery.results }}"
+      loop_control:
+        label: "{{ item.item.url }}"
 
-    # Patching the manifest makes the kubelet restart the apiserver on its own,
-    # so there is no separate restart handler here (unlike the encryption
-    # playbook, whose config-file-only changes need one).
-    - name: Wire the OIDC flags into the kube-apiserver manifest
-      become: true
-      become_method: ansible.builtin.sudo
-      ansible.builtin.script:
-        cmd: >
-          files/kube-apiserver-oidc-patch.py
-          --oidc-issuer-url={{ apiserver_oidc_issuer_url }}
-          --oidc-client-id={{ apiserver_oidc_client_id }}
-          --oidc-username-claim={{ apiserver_oidc_username_claim }}
-          --oidc-groups-claim={{ apiserver_oidc_groups_claim }}
-      register: apiserver_oidc_patch
-      changed_when: apiserver_oidc_patch.rc == 2
-      failed_when: apiserver_oidc_patch.rc not in [0, 2]
+    # One control plane means a config the apiserver refuses is a full outage, so
+    # anything that goes wrong from here puts the previous manifest back.
+    - name: Switch the apiserver to the authentication config
+      block:
+        - name: Put the authentication config in place
+          ansible.builtin.include_tasks: tasks/apiserver-authn.yml
 
-    - name: Wait for the API server to report ready
-      become: true
-      become_method: ansible.builtin.sudo
-      ansible.builtin.command: >
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /readyz
-      register: apiserver_oidc_readyz
-      until: apiserver_oidc_readyz.rc == 0 and (apiserver_oidc_readyz.stdout | trim) == 'ok'
-      retries: 60
-      delay: 5
-      changed_when: false
+        - name: Read the config's checksum
+          ansible.builtin.stat:
+            path: "{{ apiserver_authn_config_file }}"
+            checksum_algorithm: sha256
+          register: apiserver_oidc_config
 
-    - name: Confirm the running apiserver carries the flags
-      become: true
-      become_method: ansible.builtin.sudo
-      ansible.builtin.shell: >
-        set -o pipefail &&
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pod
-        -l component=kube-apiserver
-        -o jsonpath='{.items[0].spec.containers[0].command}'
-      args:
-        executable: /bin/bash
-      register: apiserver_oidc_running
-      # Retried because right after the patch the kubelet may not have swapped
-      # the pod yet, so the OLD apiserver can still answer the readiness check
-      # above; it would not carry the flag.
-      until: "('--oidc-issuer-url=' + apiserver_oidc_issuer_url) in apiserver_oidc_running.stdout"
-      retries: 30
-      delay: 5
-      changed_when: false
+        # The apiserver publishes the hash of the config it runs on, so this
+        # holds only once it has restarted or re-read the file (within a minute).
+        # Readiness alone proves neither: right after the patch the old one can
+        # still answer, and a changed file it refuses only fails at its next
+        # start.
+        - name: Wait for the API server to run on this config
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.shell: >
+            set -o pipefail &&
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /readyz >/dev/null &&
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /metrics |
+            grep '^apiserver_authentication_config_controller_last_config_info'
+          args:
+            executable: /bin/bash
+          register: apiserver_oidc_running
+          until: >-
+            apiserver_oidc_running.rc == 0 and
+            ('sha256:' + apiserver_oidc_config.stat.checksum) in apiserver_oidc_running.stdout
+          retries: 36
+          delay: 5
+          changed_when: false
+          when: not ansible_check_mode
+
+      rescue:
+        # Each backup is from this run only if this run changed that file.
+        - name: Put the previous authentication config back
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.copy:
+            src: "{{ apiserver_authn_config.backup_file }}"
+            dest: "{{ apiserver_authn_config_file }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when: apiserver_authn_config.backup_file is defined
+
+        - name: Put the previous kube-apiserver manifest back
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.copy:
+            src: /etc/kubernetes/kube-apiserver.yaml.pre-oidc
+            dest: /etc/kubernetes/manifests/kube-apiserver.yaml
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+          when: apiserver_authn_patch.rc | default(0) == 2
+
+        - name: Wait for the API server to report ready again
+          become: true
+          become_method: ansible.builtin.sudo
+          ansible.builtin.command: >
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /readyz
+          register: apiserver_oidc_readyz
+          until: apiserver_oidc_readyz.rc == 0 and (apiserver_oidc_readyz.stdout | trim) == 'ok'
+          retries: 60
+          delay: 5
+          changed_when: false
+
+        - name: Report the rollback
+          ansible.builtin.fail:
+            msg: >-
+              The API server did not take the new {{ apiserver_authn_config_file }},
+              so whatever this run changed is back as it was. See why with:
+              sudo crictl logs $(sudo crictl ps -aq --name kube-apiserver | head -1)
