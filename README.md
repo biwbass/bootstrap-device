@@ -126,6 +126,45 @@ also be in OpenBao at `secret/dex/oidc-clients`, key `ARGOCD_CLIENT_SECRET`,
 which Dex reads — Dex and ArgoCD must agree on the client secret for SSO to
 work. Generate it once here, then put it there.
 
+## Signing in to the Kubernetes API
+
+Headlamp and `kubectl` can sign people in with Authentik, and the API server
+then treats them as themselves. `playbooks/apiserver-oidc.yml` tells it whose
+tokens to accept, from `apiserver_oidc_issuers` in
+`inventory/group_vars/control_plane/vars.yml`:
+
+```bash
+ansible-playbook -i inventory/hosts.yml playbooks/apiserver-oidc.yml
+```
+
+It writes an `AuthenticationConfiguration` to `/etc/kubernetes/authn/config.yaml`
+and points `kube-apiserver` at it. Unlike the `--oidc-*` flags it replaces, the
+file can name several issuers, so a new one can be tried beside the old. What
+each group may do is in homelab-infra's RoleBindings, and so is
+[how to set up `kubectl`](https://github.com/biwbass/homelab-infra/blob/main/docs/kubectl-login.md).
+
+- **The first run restarts `kube-apiserver`,** a brief full API outage
+  (~15-30s). Running workloads keep running. Take an etcd snapshot first if the
+  last one is old: `/usr/local/sbin/etcd-snapshot`.
+- **Later changes to the issuers need no restart.** The API server re-reads the
+  file within a minute.
+- **A config the API server refuses is rolled back.** The playbook waits up to 3
+  minutes for the API server to report that it runs on the new file. If it
+  doesn't, the playbook puts back what it changed and fails.
+- **Every issuer must be up** when the playbook runs: it checks them first.
+- `kubeadm upgrade` drops the flag; `kubernetes-upgrade.yml` puts it back.
+
+To go back to the flags from before the first run, on the control plane:
+
+```bash
+sudo cp /etc/kubernetes/kube-apiserver.yaml.pre-oidc /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+That file is the manifest from before the last time the manifest changed, so
+check that it has the `--oidc-*` flags first. After a Kubernetes upgrade it no
+longer does. The admin kubeconfig (`/etc/kubernetes/admin.conf`) uses a
+certificate and works whatever the issuers are.
+
 ## etcd Encryption at Rest
 
 By default Kubernetes stores Secrets in etcd as plain base64 — anyone with an
@@ -2162,15 +2201,16 @@ been rehearsed.
     ├── vm-ctl-access.yml         # Restricted vm-ctl user on the control plane (fixed verbs only), authorizing the runner's key; run after vm-runner.yml
     ├── vm-runner.yml             # Headless QEMU runner for the control-plane VM: service user, boot-time LaunchDaemon (run on demand, not via main.yml)
     ├── argocd-dex-sso.yml        # Patches argocd-cm/argocd-secret for Dex SSO (run on demand, not via main.yml)
+    ├── apiserver-oidc.yml        # Whose sign-in tokens kube-apiserver accepts (run on demand; the first run restarts it)
     ├── etcd-encryption-at-rest.yml # Encrypts Secrets at rest in etcd (run on demand, not via main.yml)
     ├── etcd-snapshot-backup.yml  # Installs the verified-snapshot systemd timer (safe to run, no API outage)
     ├── control-plane-metrics-endpoints.yml # Exposes kube-cm/scheduler/etcd/kube-proxy metrics off loopback for Prometheus (run on demand, not via main.yml)
     ├── kubernetes-upgrade.yml    # One-minor kubeadm upgrade: apply, drain, kubelet, uncordon, verify (brief API outage; run per minor)
     ├── os-patch.yml              # Rolling apt dist-upgrade + reboot where needed, one node at a time with a drain (held packages untouched)
     ├── build-autoinstall-iso.yml # Ubuntu autoinstall seed ISO for the control-plane VM
-    ├── files/                    # kube-apiserver manifest patcher (encryption); kubeadm-config/kube-proxy metrics patcher
-    ├── tasks/                    # shared task files (node name from kubelet cert; per-node upgrade; per-node OS patch; metrics endpoints)
-    └── templates/                # user-data / meta-data / EncryptionConfiguration / mlx launchd plist templates
+    ├── files/                    # kube-apiserver manifest patchers (encryption, sign-in); kubeadm-config/kube-proxy metrics patcher
+    ├── tasks/                    # shared task files (node name from kubelet cert; per-node upgrade; per-node OS patch; metrics endpoints; apiserver sign-in config)
+    └── templates/                # user-data / meta-data / EncryptionConfiguration / AuthenticationConfiguration / mlx launchd plist templates
 ```
 
 ## License

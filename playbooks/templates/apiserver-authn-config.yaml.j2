@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Whose sign-in tokens kube-apiserver accepts (playbooks/apiserver-oidc.yml).
+# The apiserver re-reads this file by itself when it changes.
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+{% for issuer in apiserver_oidc_issuers %}
+  - issuer:
+      url: {{ issuer.url }}
+      audiences:
+        - {{ issuer.client_id }}
+    claimMappings:
+      # Names go in as they are, because the RoleBindings in homelab-infra name
+      # the groups without a prefix.
+      username:
+        claim: {{ apiserver_oidc_username_claim }}
+        prefix: ""
+      groups:
+        claim: {{ apiserver_oidc_groups_claim }}
+        prefix: ""
+    # Without a prefix, nothing else keeps an issuer from claiming one of
+    # Kubernetes' own names, such as system:masters.
+    userValidationRules:
+      - expression: "!user.username.startsWith('system:')"
+        message: "the username must not start with 'system:'"
+      - expression: "user.groups.all(group, !group.startsWith('system:'))"
+        message: "a group must not start with 'system:'"
+{% endfor %}

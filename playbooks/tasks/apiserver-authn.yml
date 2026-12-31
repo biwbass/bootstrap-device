@@ -1,0 +1,39 @@
+# Puts the apiserver's AuthenticationConfiguration in place and wires it into
+# its static pod manifest. Used by playbooks/apiserver-oidc.yml and, because
+# `kubeadm upgrade` regenerates the manifest, by upgrade-node.yml.
+#
+# A wrong file stops the apiserver from starting. `validate` catches YAML
+# mistakes; anything else is for the caller to notice and roll back.
+- name: Create the authentication config directory
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.file:
+    path: "{{ apiserver_authn_config_file | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the authentication config
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/apiserver-authn-config.yaml.j2"
+    dest: "{{ apiserver_authn_config_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+    # Keeps the old file next to it, for the rollback in apiserver-oidc.yml.
+    backup: true
+    validate: python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' %s
+  register: apiserver_authn_config
+
+# Patching the manifest makes the kubelet restart the apiserver on its own.
+- name: Wire the authentication config into the kube-apiserver manifest
+  become: true
+  become_method: ansible.builtin.sudo
+  ansible.builtin.script:
+    cmd: "{{ playbook_dir }}/files/kube-apiserver-authn-patch.py {{ apiserver_authn_config_file }}"
+  register: apiserver_authn_patch
+  changed_when: apiserver_authn_patch.rc == 2
+  failed_when: apiserver_authn_patch.rc not in [0, 2]

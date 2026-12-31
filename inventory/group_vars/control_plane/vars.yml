@@ -55,12 +55,20 @@ argocd_github_app_openbao_path: argocd/github-app
 # apps/argocd-config, not here.
 argocd_namespace: argocd
 
-# kube-apiserver OIDC (see playbooks/apiserver-oidc.yml). Lets the apiserver
-# accept Dex-issued tokens, which Headlamp forwards per user. The client id must
-# match the Dex staticClient Headlamp logs in with; Dex sets aud to it.
-# email_verified is true for the LDAP connector, which the email claim needs.
-apiserver_oidc_issuer_url: "https://dex.jordanthomas.site"
-apiserver_oidc_client_id: headlamp
+# kube-apiserver sign-in (see playbooks/apiserver-oidc.yml): whose tokens it
+# accepts. Headlamp forwards each user's token, and kubectl sends its own.
+# Authentik gives every client its own issuer, and the trailing slash is part of
+# the URL. The clients are in homelab-infra: Authentik's blueprint
+# `homelab - kubernetes`, and Dex's staticClient until Headlamp has left it
+# (biwbass/homelab-infra#521).
+apiserver_oidc_issuers:
+  - url: "https://auth.jordanthomas.site/application/o/headlamp/"
+    client_id: headlamp
+  - url: "https://auth.jordanthomas.site/application/o/kubectl/"
+    client_id: kubectl
+  - url: "https://dex.jordanthomas.site"
+    client_id: headlamp
+apiserver_authn_config_file: /etc/kubernetes/authn/config.yaml
 apiserver_oidc_username_claim: email
 apiserver_oidc_groups_claim: groups
 
